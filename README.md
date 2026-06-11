@@ -17,6 +17,22 @@ with `DHCPACK`, and invalid address requests with `DHCPNAK`. Addresses are lease
 from the configured range, reused for the same client while the lease is active,
 and released on `DHCPRELEASE` or after the configured lease time expires.
 
+Core RFC 2131 behaviors are implemented:
+
+- Clients are tracked by their client identifier (option 61) when present,
+  falling back to the hardware MAC.
+- A `DHCPOFFER` only reserves the address for a short window (`-offerTimeoutSeconds`);
+  the lease is committed when the `DHCPREQUEST` arrives.
+- `DHCPREQUEST` is classified into its SELECTING / INIT-REBOOT / RENEWING-REBINDING
+  client states, each with the reply rules from RFC 2131 §4.3.2 (including staying
+  silent for unknown INIT-REBOOT clients and freeing the offer when the client
+  selects another server).
+- Replies follow the §4.1 addressing rules: back through the relay agent (giaddr)
+  when present, unicast to `ciaddr` for renewals/informs, broadcast otherwise.
+- Reply options honor the parameter request list (option 55) and its order, and
+  include renewal times T1/T2 (options 58/59). Packets are sized to their content
+  (minimum 300 bytes, capped by the client's option 57).
+
 ## Usage
 
     sudo pwsh ./psnanodhcpserv.ps1 -clientIPAddresses 192.168.1.1-192.168.1.5 \
@@ -36,6 +52,7 @@ and released on `DHCPRELEASE` or after the configured lease time expires.
 | `-serverIdentifier`  | gateway        | DHCP option 54. Defaults to the gateway.       |
 | `-netbiosNameServer` | _(none)_       | DHCP option 44. Omitted when not specified.    |
 | `-leaseTimeSeconds`  | `86400`        | DHCP option 51 (lease time), in seconds.       |
+| `-offerTimeoutSeconds` | `60`         | How long a DHCPOFFER reserves an address.      |
 
 ## Requirement
 

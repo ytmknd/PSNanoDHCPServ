@@ -18,16 +18,26 @@ BeforeAll {
             [byte[]]$Xid = @(0x12, 0x34, 0x56, 0x78),
             [string]$RequestedIP,
             [string]$ServerIdentifier,
-            [string]$ClientIP
+            [string]$ClientIP,
+            [string]$ClientId,                 # option 61, hex string
+            [string]$RelayIP,                  # giaddr
+            [switch]$BroadcastFlag,
+            [int[]]$ParameterRequestList,      # option 55
+            [int]$MaxMessageSize               # option 57
         )
         $p = [byte[]]::new(300)
         $p[0] = 1   # op = BOOTREQUEST
         $p[1] = 1   # htype = Ethernet
         $p[2] = 6   # hlen
         [Array]::Copy($Xid, 0, $p, 4, 4)
+        if ($BroadcastFlag) { $p[10] = 0x80 }
         if ($ClientIP) {
             $o = ConvertTo-IPv4Octets $ClientIP
             for ($i = 0; $i -lt 4; $i++) { $p[12 + $i] = [byte]$o[$i] }
+        }
+        if ($RelayIP) {
+            $o = ConvertTo-IPv4Octets $RelayIP
+            for ($i = 0; $i -lt 4; $i++) { $p[24 + $i] = [byte]$o[$i] }
         }
         $macBytes = ConvertFrom-HexString $Mac
         [Array]::Copy($macBytes, 0, $p, 28, 6)
@@ -48,6 +58,23 @@ BeforeAll {
             for ($i = 0; $i -lt 4; $i++) { $p[$pos + 2 + $i] = [byte]$o[$i] }
             $pos += 6
         }
+        if ($ClientId) {
+            $idBytes = ConvertFrom-HexString $ClientId
+            $p[$pos] = 61; $p[$pos + 1] = [byte]$idBytes.Length
+            [Array]::Copy($idBytes, 0, $p, $pos + 2, $idBytes.Length)
+            $pos += 2 + $idBytes.Length
+        }
+        if ($ParameterRequestList) {
+            $p[$pos] = 55; $p[$pos + 1] = [byte]$ParameterRequestList.Count
+            for ($i = 0; $i -lt $ParameterRequestList.Count; $i++) { $p[$pos + 2 + $i] = [byte]$ParameterRequestList[$i] }
+            $pos += 2 + $ParameterRequestList.Count
+        }
+        if ($MaxMessageSize) {
+            $p[$pos] = 57; $p[$pos + 1] = 2
+            $p[$pos + 2] = [byte](($MaxMessageSize -shr 8) -band 0xFF)
+            $p[$pos + 3] = [byte]($MaxMessageSize -band 0xFF)
+            $pos += 4
+        }
         $p[$pos] = 255 # end
         return , $p
     }
@@ -63,6 +90,21 @@ BeforeAll {
     function Get-Yiaddr {
         param([byte[]]$Bytes)
         return ('{0}.{1}.{2}.{3}' -f $Bytes[16], $Bytes[17], $Bytes[18], $Bytes[19])
+    }
+
+    # Walk the option TLVs of a raw packet and return the codes in wire order.
+    function Get-OptionCodeSequence {
+        param([byte[]]$Bytes)
+        $codes = [System.Collections.Generic.List[int]]::new()
+        $pos = 240
+        while ($pos -lt $Bytes.Length) {
+            $code = $Bytes[$pos]
+            if ($code -eq 255) { break }
+            if ($code -eq 0) { $pos++; continue }
+            $codes.Add([int]$code)
+            $pos += 2 + $Bytes[$pos + 1]
+        }
+        return , $codes.ToArray()
     }
 }
 
@@ -150,32 +192,32 @@ Describe 'Get-LeasableIPAddress' {
     }
 
     It 'allocates the lowest free address first' {
-        Get-LeasableIPAddress -Config $cfg -ClientMac '001122334455' | Should -Be '192.168.1.10'
+        Get-LeasableIPAddress -Config $cfg -ClientKey '001122334455' | Should -Be '192.168.1.10'
     }
 
     It 'returns the same address for a repeated MAC' {
-        $first = Get-LeasableIPAddress -Config $cfg -ClientMac '001122334455'
-        $again = Get-LeasableIPAddress -Config $cfg -ClientMac '001122334455'
+        $first = Get-LeasableIPAddress -Config $cfg -ClientKey '001122334455'
+        $again = Get-LeasableIPAddress -Config $cfg -ClientKey '001122334455'
         $again | Should -Be $first
     }
 
     It 'gives different addresses to different MACs' {
-        $a = Get-LeasableIPAddress -Config $cfg -ClientMac 'aaaaaaaaaaaa'
-        $b = Get-LeasableIPAddress -Config $cfg -ClientMac 'bbbbbbbbbbbb'
+        $a = Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa'
+        $b = Get-LeasableIPAddress -Config $cfg -ClientKey 'bbbbbbbbbbbb'
         $a | Should -Not -Be $b
     }
 
     It 'is case-insensitive on the MAC key' {
-        $lower = Get-LeasableIPAddress -Config $cfg -ClientMac 'aabbccddeeff'
-        $upper = Get-LeasableIPAddress -Config $cfg -ClientMac 'AABBCCDDEEFF'
+        $lower = Get-LeasableIPAddress -Config $cfg -ClientKey 'aabbccddeeff'
+        $upper = Get-LeasableIPAddress -Config $cfg -ClientKey 'AABBCCDDEEFF'
         $upper | Should -Be $lower
     }
 
     It 'throws when the pool is exhausted' {
-        Get-LeasableIPAddress -Config $cfg -ClientMac '111111111111' | Out-Null
-        Get-LeasableIPAddress -Config $cfg -ClientMac '222222222222' | Out-Null
-        Get-LeasableIPAddress -Config $cfg -ClientMac '333333333333' | Out-Null
-        { Get-LeasableIPAddress -Config $cfg -ClientMac '444444444444' } | Should -Throw
+        Get-LeasableIPAddress -Config $cfg -ClientKey '111111111111' | Out-Null
+        Get-LeasableIPAddress -Config $cfg -ClientKey '222222222222' | Out-Null
+        Get-LeasableIPAddress -Config $cfg -ClientKey '333333333333' | Out-Null
+        { Get-LeasableIPAddress -Config $cfg -ClientKey '444444444444' } | Should -Throw
     }
 }
 
@@ -301,8 +343,9 @@ Describe 'REQUEST -> ACK round-trip' {
         $config = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
             -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
 
+        # SELECTING-state request: requested IP plus our server identifier.
         $request = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 `
-                -Mac 'deadbeef0002' -RequestedIP '10.0.0.55')
+                -Mac 'deadbeef0002' -RequestedIP '10.0.0.55' -ServerIdentifier '10.0.0.1')
         $action = Get-DhcpResponseAction -Config $config -Request $request
         $ackBytes = New-DhcpReplyPacket -Config $config -Request $request `
             -MessageType $action.ReplyType -PreferredIP $action.PreferredIP `
@@ -313,7 +356,7 @@ Describe 'REQUEST -> ACK round-trip' {
         $config.Leases['deadbeef0002'] | Should -Be '10.0.0.55'
     }
 
-    It 'ignores requests addressed to another DHCP server' {
+    It 'forgets the offer when the client selects another DHCP server' {
         $config = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
             -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
             -ServerIdentifier '10.0.0.1'
@@ -322,7 +365,7 @@ Describe 'REQUEST -> ACK round-trip' {
                 -RequestedIP '10.0.0.55' -ServerIdentifier '10.0.0.254')
         $action = Get-DhcpResponseAction -Config $config -Request $request
 
-        $action.Action | Should -Be 'Ignore'
+        $action.Action | Should -Be 'Forget'
         $config.Leases.Count | Should -Be 0
     }
 
@@ -375,11 +418,11 @@ Describe 'Lease lifecycle and reply failures' {
     It 'releases a lease on DHCPRELEASE' {
         $config = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
             -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
-        Get-LeasableIPAddress -Config $config -ClientMac 'deadbeef0005' | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef0005' | Should -Be '10.0.0.50'
 
         $request = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 7 -Mac 'deadbeef0005')
         $action = Get-DhcpResponseAction -Config $config -Request $request
-        Remove-DhcpLease -Config $config -ClientMac $request.ClientMac
+        Remove-DhcpLease -Config $config -ClientKey $request.LeaseKey
 
         $action.Action | Should -Be 'Release'
         $config.Leases.Count | Should -Be 0
@@ -388,14 +431,14 @@ Describe 'Lease lifecycle and reply failures' {
     It 'marks a declined address unavailable for future offers' {
         $config = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.51' `
             -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
-        Get-LeasableIPAddress -Config $config -ClientMac 'deadbeef0006' | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef0006' | Should -Be '10.0.0.50'
 
         $decline = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 4 `
                 -Mac 'deadbeef0006' -RequestedIP '10.0.0.50')
         Add-DhcpDecline -Config $config -Request $decline
 
         $config.Leases.Count | Should -Be 0
-        Get-LeasableIPAddress -Config $config -ClientMac 'deadbeef0007' | Should -Be '10.0.0.51'
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef0007' | Should -Be '10.0.0.51'
     }
 
     It 'expires leases after LeaseTimeSeconds' {
@@ -404,7 +447,315 @@ Describe 'Lease lifecycle and reply failures' {
             -LeaseTimeSeconds 1
         $now = [datetime]'2026-05-30T00:00:00Z'
 
-        Get-LeasableIPAddress -Config $config -ClientMac 'deadbeef0008' -NowUtc $now | Should -Be '10.0.0.50'
-        Get-LeasableIPAddress -Config $config -ClientMac 'deadbeef0009' -NowUtc $now.AddSeconds(2) | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef0008' -NowUtc $now | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef0009' -NowUtc $now.AddSeconds(2) | Should -Be '10.0.0.50'
+    }
+
+    It 'extends the lease expiry when the same client re-requests' {
+        $config = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -LeaseTimeSeconds 100
+        $now = [datetime]'2026-05-30T00:00:00Z'
+
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef000a' -NowUtc $now | Out-Null
+        Get-LeasableIPAddress -Config $config -ClientKey 'deadbeef000a' -NowUtc $now.AddSeconds(50) | Out-Null
+        $config.LeaseExpiresAtUtc['deadbeef000a'] | Should -Be $now.AddSeconds(150)
+    }
+}
+
+Describe 'Client identifier (option 61)' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+    }
+
+    It 'uses the client identifier as the lease key when present' {
+        $p = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff' -ClientId '01aabbccddeeff')
+        $p.ClientId | Should -Be '01aabbccddeeff'
+        $p.LeaseKey | Should -Be '01aabbccddeeff'
+        $p.ClientMac | Should -Be 'aabbccddeeff'
+    }
+
+    It 'falls back to the MAC as the lease key without option 61' {
+        $p = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff')
+        $p.ClientId | Should -BeNullOrEmpty
+        $p.LeaseKey | Should -Be 'aabbccddeeff'
+    }
+
+    It 'gives the same address to the same client id on different MACs' {
+        $r1 = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aaaaaaaaaaaa' -ClientId '01deadbeef01')
+        $r2 = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'bbbbbbbbbbbb' -ClientId '01deadbeef01')
+        $ip1 = Get-Yiaddr (New-DhcpReplyPacket -Config $cfg -Request $r1 -MessageType 'OFFER')
+        $ip2 = Get-Yiaddr (New-DhcpReplyPacket -Config $cfg -Request $r2 -MessageType 'OFFER')
+        $ip2 | Should -Be $ip1
+    }
+
+    It 'still writes the hardware MAC into chaddr of the reply' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff' -ClientId '01deadbeef02')
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+        (Read-DhcpPacket -Bytes $reply).ClientMac | Should -Be 'aabbccddeeff'
+    }
+}
+
+Describe 'Get-DhcpReplyDestination (RFC 2131 section 4.1)' {
+    It 'unicasts to giaddr port 67 for relayed requests' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -RelayIP '10.0.0.254')
+        $d = Get-DhcpReplyDestination -Request $r -ReplyType 'OFFER'
+        $d.Address | Should -Be '10.0.0.254'
+        $d.Port    | Should -Be 67
+    }
+
+    It 'unicasts an ACK to a non-zero ciaddr on port 68' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 8 -ClientIP '10.0.0.99')
+        $d = Get-DhcpReplyDestination -Request $r -ReplyType 'ACK'
+        $d.Address | Should -Be '10.0.0.99'
+        $d.Port    | Should -Be 68
+    }
+
+    It 'always broadcasts a NAK to non-relayed clients' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -ClientIP '10.0.0.99')
+        $d = Get-DhcpReplyDestination -Request $r -ReplyType 'NAK'
+        $d.Address | Should -Be '255.255.255.255'
+        $d.Port    | Should -Be 68
+    }
+
+    It 'broadcasts when the client set the broadcast flag' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -BroadcastFlag)
+        $d = Get-DhcpReplyDestination -Request $r -ReplyType 'OFFER'
+        $d.Address | Should -Be '255.255.255.255'
+        $d.Port    | Should -Be 68
+    }
+
+    It 'falls back to broadcast for a fresh client without ciaddr' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $d = Get-DhcpReplyDestination -Request $r -ReplyType 'OFFER'
+        $d.Address | Should -Be '255.255.255.255'
+        $d.Port    | Should -Be 68
+    }
+}
+
+Describe 'Reply packet header fields' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+    }
+
+    It 'copies the flags field from the request' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -BroadcastFlag)
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+        ($reply[10] -band 0x80) | Should -Be 0x80
+    }
+
+    It 'copies giaddr from the request' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -RelayIP '10.0.0.254')
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+        ('{0}.{1}.{2}.{3}' -f $reply[24], $reply[25], $reply[26], $reply[27]) | Should -Be '10.0.0.254'
+    }
+
+    It 'sets the broadcast bit on a relayed NAK' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -RelayIP '10.0.0.254' -RequestedIP '10.0.1.5')
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'NAK' -NoAddressLease
+        ($reply[10] -band 0x80) | Should -Be 0x80
+    }
+
+    It 'echoes ciaddr on an ACK' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 8 -ClientIP '10.0.0.99')
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'ACK' -NoAddressLease
+        ('{0}.{1}.{2}.{3}' -f $reply[12], $reply[13], $reply[14], $reply[15]) | Should -Be '10.0.0.99'
+    }
+}
+
+Describe 'REQUEST state machine (RFC 2131 section 4.3.2)' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -ServerIdentifier '10.0.0.1'
+    }
+
+    It 'ACKs a SELECTING request aimed at this server' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -RequestedIP '10.0.0.55' -ServerIdentifier '10.0.0.1')
+        $a = Get-DhcpResponseAction -Config $cfg -Request $r
+        $a.Action      | Should -Be 'Reply'
+        $a.ReplyType   | Should -Be 'ACK'
+        $a.PreferredIP | Should -Be '10.0.0.55'
+        $a.State       | Should -Be 'SELECTING'
+    }
+
+    It 'stays silent for an INIT-REBOOT request from an unknown client' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -RequestedIP '10.0.0.55')
+        $a = Get-DhcpResponseAction -Config $cfg -Request $r
+        $a.Action | Should -Be 'Ignore'
+        $a.State  | Should -Be 'INIT-REBOOT'
+    }
+
+    It 'ACKs an INIT-REBOOT request that matches the recorded lease' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aabbccddeeff' | Should -Be '10.0.0.50'
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' -RequestedIP '10.0.0.50')
+        $a = Get-DhcpResponseAction -Config $cfg -Request $r
+        $a.ReplyType   | Should -Be 'ACK'
+        $a.PreferredIP | Should -Be '10.0.0.50'
+        $a.State       | Should -Be 'INIT-REBOOT'
+    }
+
+    It 'NAKs an INIT-REBOOT request that contradicts the recorded lease' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aabbccddeeff' | Should -Be '10.0.0.50'
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' -RequestedIP '10.0.0.51')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).ReplyType | Should -Be 'NAK'
+    }
+
+    It 'ACKs a RENEWING request whose ciaddr matches the lease' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aabbccddeeff' | Should -Be '10.0.0.50'
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' -ClientIP '10.0.0.50')
+        $a = Get-DhcpResponseAction -Config $cfg -Request $r
+        $a.ReplyType   | Should -Be 'ACK'
+        $a.PreferredIP | Should -Be '10.0.0.50'
+        $a.State       | Should -Be 'RENEWING/REBINDING'
+    }
+
+    It 'NAKs a RENEWING request whose ciaddr contradicts the lease' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aabbccddeeff' | Should -Be '10.0.0.50'
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' -ClientIP '10.0.0.51')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).ReplyType | Should -Be 'NAK'
+    }
+
+    It 'adopts an unknown renewing client whose ciaddr is inside the range' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' -ClientIP '10.0.0.52')
+        $a = Get-DhcpResponseAction -Config $cfg -Request $r
+        $a.ReplyType   | Should -Be 'ACK'
+        $a.PreferredIP | Should -Be '10.0.0.52'
+    }
+
+    It 'NAKs a renewing client whose ciaddr is outside the range' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' -ClientIP '10.0.1.5')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).ReplyType | Should -Be 'NAK'
+    }
+
+    It 'ignores a malformed request from a client it does not know' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).Action | Should -Be 'Ignore'
+    }
+
+    It 'leniently ACKs a malformed request from a client holding an offer' {
+        $discover = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff')
+        New-DhcpReplyPacket -Config $cfg -Request $discover -MessageType 'OFFER' | Out-Null
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).ReplyType | Should -Be 'ACK'
+    }
+}
+
+Describe 'OFFER state lifecycle' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+    }
+
+    It 'records an offer, not a lease, on DISCOVER' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff')
+        New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER' | Out-Null
+        $cfg.Offers.Count | Should -Be 1
+        $cfg.Leases.Count | Should -Be 0
+    }
+
+    It 'reserves the offered address against other clients' {
+        $r1 = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aaaaaaaaaaaa')
+        $r2 = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'bbbbbbbbbbbb')
+        $ip1 = Get-Yiaddr (New-DhcpReplyPacket -Config $cfg -Request $r1 -MessageType 'OFFER')
+        $ip2 = Get-Yiaddr (New-DhcpReplyPacket -Config $cfg -Request $r2 -MessageType 'OFFER')
+        $ip1 | Should -Not -Be $ip2
+    }
+
+    It 'repeats the same offer for a repeated DISCOVER' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff')
+        $ip1 = Get-Yiaddr (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER')
+        $ip2 = Get-Yiaddr (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER')
+        $ip2 | Should -Be $ip1
+    }
+
+    It 'promotes the offer to a lease on REQUEST' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -Mac 'aabbccddeeff')
+        New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER' | Out-Null
+        New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'ACK' | Out-Null
+        $cfg.Leases['aabbccddeeff'] | Should -Be '10.0.0.50'
+        $cfg.Offers.Count | Should -Be 0
+    }
+
+    It 'expires offers after OfferTimeoutSeconds' {
+        $tight = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -OfferTimeoutSeconds 60
+        $now = [datetime]'2026-05-30T00:00:00Z'
+
+        Get-LeasableIPAddress -Config $tight -ClientKey 'aaaaaaaaaaaa' -Offer -NowUtc $now | Should -Be '10.0.0.50'
+        { Get-LeasableIPAddress -Config $tight -ClientKey 'bbbbbbbbbbbb' -Offer -NowUtc $now } | Should -Throw
+        Get-LeasableIPAddress -Config $tight -ClientKey 'bbbbbbbbbbbb' -Offer -NowUtc $now.AddSeconds(61) | Should -Be '10.0.0.50'
+    }
+
+    It 'treats a DISCOVER preference as a hint and falls back when taken' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'bbbbbbbbbbbb' -PreferredIP '10.0.0.50' -Offer | Should -Be '10.0.0.51'
+    }
+
+    It 'removes the offer with Remove-DhcpOffer' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aabbccddeeff' -Offer | Out-Null
+        Remove-DhcpOffer -Config $cfg -ClientKey 'aabbccddeeff'
+        $cfg.Offers.Count | Should -Be 0
+    }
+}
+
+Describe 'Parameter request list (option 55)' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' -DomainName 'lan'
+    }
+
+    It 'returns requested options in the requested order after the fixed options' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -ParameterRequestList @(6, 3, 1))
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+        (Get-OptionCodeSequence $reply) -join ',' | Should -Be '53,54,51,58,59,6,3,1'
+    }
+
+    It 'omits configurable options the client did not request' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -ParameterRequestList @(1, 3))
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+        (Read-DhcpPacket -Bytes $reply).Options.ContainsKey(15) | Should -BeFalse
+        (Read-DhcpPacket -Bytes $reply).Options.ContainsKey(6)  | Should -BeFalse
+    }
+
+    It 'sends the full default set when no list is supplied' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+        (Get-OptionCodeSequence $reply) -join ',' | Should -Be '53,54,51,58,59,1,3,6,15'
+    }
+}
+
+Describe 'Renewal times (options 58/59) and packet size' {
+    It 'derives T1 (50%) and T2 (87.5%) from the lease time' {
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -LeaseTimeSeconds 1000
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $offer = Read-DhcpPacket -Bytes (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER')
+        ($offer.Options[58] -join ',') | Should -Be '0,0,1,244'   # 500
+        ($offer.Options[59] -join ',') | Should -Be '0,0,3,107'   # 875
+    }
+
+    It 'pads short replies to the 300-byte BOOTP minimum' {
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' -DomainName 'lan'
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER').Length | Should -Be 300
+    }
+
+    It 'grows the packet beyond 300 bytes when options need the room' {
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -DomainName ('a' * 255)
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER').Length | Should -Be 543
+    }
+
+    It 'parses the maximum message size option (57)' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -MaxMessageSize 1024)
+        $r.MaxMessageSize | Should -Be 1024
     }
 }

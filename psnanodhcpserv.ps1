@@ -53,6 +53,9 @@ Param(
     [string]$netbiosNameServer,
     [int]$leaseTimeSeconds = 86400,
 
+    # How long a DHCPOFFER reserves an address while waiting for the REQUEST.
+    [int]$offerTimeoutSeconds = 60,
+
     # Listen only and never reply (useful for inspecting DHCP traffic).
     [switch]$noreplymode
 )
@@ -175,7 +178,8 @@ function New-DhcpServerConfig {
         [string]$DomainName = 'localdomain',
         [string]$ServerIdentifier,
         [string]$NetBIOSNameServer,
-        [int]$LeaseTimeSeconds = 86400
+        [int]$LeaseTimeSeconds = 86400,
+        [int]$OfferTimeoutSeconds = 60
     )
 
     $range = Get-IPRange $ClientIPAddresses
@@ -200,20 +204,24 @@ function New-DhcpServerConfig {
     }
 
     if ($LeaseTimeSeconds -le 0) { throw "LeaseTimeSeconds must be positive." }
+    if ($OfferTimeoutSeconds -le 0) { throw "OfferTimeoutSeconds must be positive." }
 
     return [PSCustomObject]@{
-        RangeStart        = $range.Start
-        RangeEnd          = $range.End
-        SubnetMask        = $SubnetMask
-        Router            = $Router
-        DnsServer         = $DnsServer
-        DomainName        = $DomainName
-        ServerIdentifier  = $ServerIdentifier
-        NetBIOSNameServer = $NetBIOSNameServer
-        LeaseTimeSeconds  = $LeaseTimeSeconds
-        Leases            = @{}
-        LeaseExpiresAtUtc = @{}
-        DeclinedAddresses = @{}
+        RangeStart          = $range.Start
+        RangeEnd            = $range.End
+        SubnetMask          = $SubnetMask
+        Router              = $Router
+        DnsServer           = $DnsServer
+        DomainName          = $DomainName
+        ServerIdentifier    = $ServerIdentifier
+        NetBIOSNameServer   = $NetBIOSNameServer
+        LeaseTimeSeconds    = $LeaseTimeSeconds
+        OfferTimeoutSeconds = $OfferTimeoutSeconds
+        Leases              = @{}
+        LeaseExpiresAtUtc   = @{}
+        Offers              = @{}
+        OfferExpiresAtUtc   = @{}
+        DeclinedAddresses   = @{}
     }
 }
 
@@ -234,10 +242,17 @@ function Remove-ExpiredDhcpState {
         [datetime]$NowUtc = (Get-Date).ToUniversalTime()
     )
 
-    foreach ($mac in @($Config.LeaseExpiresAtUtc.Keys)) {
-        if ($Config.LeaseExpiresAtUtc[$mac] -le $NowUtc) {
-            $Config.LeaseExpiresAtUtc.Remove($mac)
-            $Config.Leases.Remove($mac)
+    foreach ($key in @($Config.LeaseExpiresAtUtc.Keys)) {
+        if ($Config.LeaseExpiresAtUtc[$key] -le $NowUtc) {
+            $Config.LeaseExpiresAtUtc.Remove($key)
+            $Config.Leases.Remove($key)
+        }
+    }
+
+    foreach ($key in @($Config.OfferExpiresAtUtc.Keys)) {
+        if ($Config.OfferExpiresAtUtc[$key] -le $NowUtc) {
+            $Config.OfferExpiresAtUtc.Remove($key)
+            $Config.Offers.Remove($key)
         }
     }
 
@@ -250,51 +265,77 @@ function Remove-ExpiredDhcpState {
 
 function Get-LeasableIPAddress {
     <#
-        Return an address for the given client. A MAC that already holds a lease
-        receives the same address again; otherwise the lowest free address in the
-        configured range is allocated and recorded. Throws when the pool is empty.
+        Return an address for the given client key (option 61 client identifier
+        when present, otherwise the chaddr MAC). With -Offer the address is only
+        reserved for OfferTimeoutSeconds (DHCPDISCOVER); a later call without
+        -Offer promotes that reservation to a real lease (DHCPREQUEST). A key
+        that already holds a lease always receives the same address, and a
+        repeated lease call extends the lease expiry. Throws when no address
+        can be served.
     #>
     [OutputType([string])]
     param(
         [Parameter(Mandatory)][psobject]$Config,
-        [Parameter(Mandatory)][string]$ClientMac,
+        [Parameter(Mandatory)][string]$ClientKey,
         [string]$PreferredIP,
+        [switch]$Offer,
         [datetime]$NowUtc = (Get-Date).ToUniversalTime()
     )
 
     Remove-ExpiredDhcpState -Config $Config -NowUtc $NowUtc
 
-    $mac = $ClientMac.ToLower()
-    if ($Config.Leases.ContainsKey($mac)) {
-        if (-not [string]::IsNullOrEmpty($PreferredIP) -and $Config.Leases[$mac] -ne $PreferredIP) {
-            throw "Client already has a different lease: $($Config.Leases[$mac])"
+    $key = $ClientKey.ToLower()
+    if ($Config.Leases.ContainsKey($key)) {
+        if (-not $Offer -and -not [string]::IsNullOrEmpty($PreferredIP) -and $Config.Leases[$key] -ne $PreferredIP) {
+            throw "Client already has a different lease: $($Config.Leases[$key])"
         }
-        return $Config.Leases[$mac]
+        if (-not $Offer) {
+            $Config.LeaseExpiresAtUtc[$key] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds) # renew
+        }
+        return $Config.Leases[$key]
+    }
+
+    if ($Config.Offers.ContainsKey($key)) {
+        $offeredIP = $Config.Offers[$key]
+        if ($Offer) {
+            $Config.OfferExpiresAtUtc[$key] = $NowUtc.AddSeconds($Config.OfferTimeoutSeconds)
+            return $offeredIP
+        }
+        $Config.Offers.Remove($key)
+        $Config.OfferExpiresAtUtc.Remove($key)
+        if ([string]::IsNullOrEmpty($PreferredIP) -or $PreferredIP -eq $offeredIP) {
+            $Config.Leases[$key] = $offeredIP
+            $Config.LeaseExpiresAtUtc[$key] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
+            return $offeredIP
+        }
+        # The client requested something other than what we offered; fall
+        # through and try to honor the request as a fresh allocation.
     }
 
     $used = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($ip in $Config.Leases.Values) { [void]$used.Add($ip) }
+    foreach ($ip in $Config.Offers.Values) { [void]$used.Add($ip) }
     foreach ($ip in $Config.DeclinedAddresses.Keys) { [void]$used.Add($ip) }
 
     if (-not [string]::IsNullOrEmpty($PreferredIP)) {
         [void](ConvertTo-IPv4Octets $PreferredIP)
-        if (-not (Test-IPInRange -Config $Config -IPAddress $PreferredIP)) {
-            throw "Requested IP address is outside the configured range: $PreferredIP"
+        $inRange = Test-IPInRange -Config $Config -IPAddress $PreferredIP
+        if ($inRange -and -not $used.Contains($PreferredIP)) {
+            Set-DhcpAllocation -Config $Config -ClientKey $key -IPAddress $PreferredIP -Offer:$Offer -NowUtc $NowUtc
+            return $PreferredIP
         }
-        if ($used.Contains($PreferredIP)) {
+        if (-not $Offer) {
+            # A REQUEST is a commitment, so an unavailable address is an error;
+            # a DISCOVER preference is only a hint and falls through to scan.
+            if (-not $inRange) { throw "Requested IP address is outside the configured range: $PreferredIP" }
             throw "Requested IP address is not available: $PreferredIP"
         }
-
-        $Config.Leases[$mac] = $PreferredIP
-        $Config.LeaseExpiresAtUtc[$mac] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
-        return $PreferredIP
     }
 
     for ($value = $Config.RangeStart; $value -le $Config.RangeEnd; $value++) {
         $ipStr = ConvertFrom-UInt32IP $value
         if (-not $used.Contains($ipStr)) {
-            $Config.Leases[$mac] = $ipStr
-            $Config.LeaseExpiresAtUtc[$mac] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
+            Set-DhcpAllocation -Config $Config -ClientKey $key -IPAddress $ipStr -Offer:$Offer -NowUtc $NowUtc
             return $ipStr
         }
         if ($value -eq [uint32]::MaxValue) { break } # guard against $value++ wrap-around
@@ -303,15 +344,50 @@ function Get-LeasableIPAddress {
     throw "No leasable IP address available in the configured range."
 }
 
-function Remove-DhcpLease {
+function Set-DhcpAllocation {
+    <# Record an allocation as either a short-lived offer or a full lease. #>
     param(
         [Parameter(Mandatory)][psobject]$Config,
-        [Parameter(Mandatory)][string]$ClientMac
+        [Parameter(Mandatory)][string]$ClientKey,
+        [Parameter(Mandatory)][string]$IPAddress,
+        [switch]$Offer,
+        [datetime]$NowUtc = (Get-Date).ToUniversalTime()
     )
 
-    $mac = $ClientMac.ToLower()
-    $Config.Leases.Remove($mac)
-    $Config.LeaseExpiresAtUtc.Remove($mac)
+    if ($Offer) {
+        $Config.Offers[$ClientKey] = $IPAddress
+        $Config.OfferExpiresAtUtc[$ClientKey] = $NowUtc.AddSeconds($Config.OfferTimeoutSeconds)
+    }
+    else {
+        $Config.Leases[$ClientKey] = $IPAddress
+        $Config.LeaseExpiresAtUtc[$ClientKey] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
+    }
+}
+
+function Remove-DhcpLease {
+    <# Forget both the lease and any pending offer held by the client key. #>
+    param(
+        [Parameter(Mandatory)][psobject]$Config,
+        [Parameter(Mandatory)][string]$ClientKey
+    )
+
+    $key = $ClientKey.ToLower()
+    $Config.Leases.Remove($key)
+    $Config.LeaseExpiresAtUtc.Remove($key)
+    $Config.Offers.Remove($key)
+    $Config.OfferExpiresAtUtc.Remove($key)
+}
+
+function Remove-DhcpOffer {
+    <# Forget only the pending offer, e.g. when the client selects another server. #>
+    param(
+        [Parameter(Mandatory)][psobject]$Config,
+        [Parameter(Mandatory)][string]$ClientKey
+    )
+
+    $key = $ClientKey.ToLower()
+    $Config.Offers.Remove($key)
+    $Config.OfferExpiresAtUtc.Remove($key)
 }
 
 function Add-DhcpDecline {
@@ -321,13 +397,16 @@ function Add-DhcpDecline {
         [datetime]$NowUtc = (Get-Date).ToUniversalTime()
     )
 
-    $mac = $Request.ClientMac.ToLower()
+    $key = $Request.LeaseKey.ToLower()
     $declinedIP = $Request.RequestedIP
-    if ([string]::IsNullOrEmpty($declinedIP) -and $Config.Leases.ContainsKey($mac)) {
-        $declinedIP = $Config.Leases[$mac]
+    if ([string]::IsNullOrEmpty($declinedIP) -and $Config.Leases.ContainsKey($key)) {
+        $declinedIP = $Config.Leases[$key]
+    }
+    if ([string]::IsNullOrEmpty($declinedIP) -and $Config.Offers.ContainsKey($key)) {
+        $declinedIP = $Config.Offers[$key]
     }
 
-    Remove-DhcpLease -Config $Config -ClientMac $Request.ClientMac
+    Remove-DhcpLease -Config $Config -ClientKey $key
     if (-not [string]::IsNullOrEmpty($declinedIP) -and (Test-IPInRange -Config $Config -IPAddress $declinedIP)) {
         $Config.DeclinedAddresses[$declinedIP] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
     }
@@ -340,8 +419,8 @@ function Add-DhcpDecline {
 function New-DhcpOption {
     <#
         Encode a single DHCP option as bytes: code, length, value...
-        Supported codes: 1/3/6/44/54 (IPv4), 15 (ASCII), 51 (lease time, uint32),
-        53 (message type, single byte).
+        Supported codes: 1/3/6/44/54 (IPv4), 15 (ASCII), 51/58/59 (uint32
+        seconds), 53 (message type, single byte).
     #>
     [OutputType([byte[]])]
     param(
@@ -352,7 +431,7 @@ function New-DhcpOption {
     switch ($Code) {
         { $_ -in 1, 3, 6, 44, 54 } { $data = [byte[]](ConvertTo-IPv4Octets $Value); break }
         15 { $data = [System.Text.Encoding]::ASCII.GetBytes([string]$Value); break }
-        51 {
+        { $_ -in 51, 58, 59 } {
             $seconds = [uint32]$Value
             $data = [byte[]]@(
                 [byte](($seconds -shr 24) -band 0xFF),
@@ -386,8 +465,11 @@ function Get-DhcpMessageTypeName {
 
 function New-DhcpReplyPacket {
     <#
-        Build a complete BOOTP/DHCP reply (OFFER, ACK, or NAK) for the parsed request.
-        Returns a fixed-size byte[] ready to be broadcast.
+        Build a complete BOOTP/DHCP reply (OFFER, ACK, or NAK) for the parsed
+        request. OFFER replies reserve the address as a short-lived offer; ACK
+        replies promote it to (or extend) a lease. The packet is sized to its
+        content, padded to the 300-byte BOOTP minimum, and never exceeds the
+        client's maximum message size (option 57, default 576).
     #>
     [OutputType([byte[]])]
     param(
@@ -397,8 +479,6 @@ function New-DhcpReplyPacket {
         [string]$PreferredIP,
         [switch]$NoAddressLease
     )
-
-    $packet = [byte[]]::new($script:PacketSize)
 
     # Build options before mutating lease state so an oversized option cannot
     # allocate an address and then fail before a reply is sent.
@@ -412,17 +492,48 @@ function New-DhcpReplyPacket {
     $opts.AddRange([byte[]](New-DhcpOption -Code 54 -Value $Config.ServerIdentifier)) # server identifier
     if ($MessageType -ne 'NAK') {
         $opts.AddRange([byte[]](New-DhcpOption -Code 51 -Value $Config.LeaseTimeSeconds)) # lease time
-        $opts.AddRange([byte[]](New-DhcpOption -Code 1 -Value $Config.SubnetMask))        # subnet mask
-        $opts.AddRange([byte[]](New-DhcpOption -Code 3 -Value $Config.Router))            # router
-        $opts.AddRange([byte[]](New-DhcpOption -Code 6 -Value $Config.DnsServer))         # DNS
-        $opts.AddRange([byte[]](New-DhcpOption -Code 15 -Value $Config.DomainName))       # domain name
+        $t1 = [uint32][math]::Floor($Config.LeaseTimeSeconds / 2)        # renewal (RFC 2131 4.4.5)
+        $t2 = [uint32][math]::Floor($Config.LeaseTimeSeconds * 7 / 8)    # rebinding
+        if ($t1 -gt 0) { $opts.AddRange([byte[]](New-DhcpOption -Code 58 -Value $t1)) }
+        if ($t2 -gt 0) { $opts.AddRange([byte[]](New-DhcpOption -Code 59 -Value $t2)) }
+
+        # Configurable options, ordered by the client's parameter request list
+        # (option 55) when present, otherwise all in default order.
+        # NB: an int index into an [ordered] dictionary is positional, so a
+        # plain hashtable plus an explicit order array is used instead.
+        $available = @{
+            1  = $Config.SubnetMask
+            3  = $Config.Router
+            6  = $Config.DnsServer
+            15 = $Config.DomainName
+        }
+        $defaultOrder = @(1, 3, 6, 15)
         if ($Config.NetBIOSNameServer) {
-            $opts.AddRange([byte[]](New-DhcpOption -Code 44 -Value $Config.NetBIOSNameServer))
+            $available[44] = $Config.NetBIOSNameServer
+            $defaultOrder += 44
+        }
+
+        $codes = if ($Request.ParameterRequestList) {
+            @($Request.ParameterRequestList | Where-Object { $available.ContainsKey($_) } | Select-Object -Unique)
+        }
+        else {
+            $defaultOrder
+        }
+        foreach ($code in $codes) {
+            $opts.AddRange([byte[]](New-DhcpOption -Code $code -Value $available[$code]))
         }
     }
     $opts.Add([byte]255) # end marker
 
-    if (240 + $opts.Count -gt $script:PacketSize) { throw "DHCP options exceed packet size." }
+    $maxSize = $script:PacketSize
+    if ($Request.MaxMessageSize -and [int]$Request.MaxMessageSize -gt $maxSize) {
+        # Trust larger client-advertised sizes but stay inside one Ethernet frame.
+        $maxSize = [Math]::Min([int]$Request.MaxMessageSize, 1472)
+    }
+    $length = [Math]::Max(300, 240 + $opts.Count) # BOOTP minimum message size
+    if ($length -gt $maxSize) { throw "DHCP options exceed the maximum message size ($maxSize bytes)." }
+
+    $packet = [byte[]]::new($length)
 
     # --- BOOTP header ---
     $packet[0] = 2  # op = BOOTREPLY
@@ -430,14 +541,31 @@ function New-DhcpReplyPacket {
     $packet[2] = 6  # hlen
     $packet[3] = 0  # hops
     [Array]::Copy($Request.TransactionIdBytes, 0, $packet, 4, 4) # xid
-    # secs(8-9), flags(10-11), ciaddr(12-15) stay zero
+    # secs(8-9) stay zero
+
+    # flags: echo the client's flags; a relayed NAK must always be broadcast
+    # on the client subnet (RFC 2131 4.3.2).
+    $packet[10] = [byte](($Request.Flags -shr 8) -band 0xFF)
+    $packet[11] = [byte]($Request.Flags -band 0xFF)
+    if ($MessageType -eq 'NAK' -and $Request.RelayIP -ne '0.0.0.0') {
+        $packet[10] = $packet[10] -bor 0x80
+    }
+
+    if ($MessageType -eq 'ACK' -and $Request.ClientIP -ne '0.0.0.0') {
+        $ciOctets = ConvertTo-IPv4Octets $Request.ClientIP
+        for ($i = 0; $i -lt 4; $i++) { $packet[12 + $i] = [byte]$ciOctets[$i] } # ciaddr
+    }
 
     if ($MessageType -ne 'NAK' -and -not $NoAddressLease) {
-        $yiaddr = Get-LeasableIPAddress -Config $Config -ClientMac $Request.ClientMac -PreferredIP $PreferredIP
+        $yiaddr = Get-LeasableIPAddress -Config $Config -ClientKey $Request.LeaseKey `
+            -PreferredIP $PreferredIP -Offer:($MessageType -eq 'OFFER')
         $yiOctets = ConvertTo-IPv4Octets $yiaddr
         for ($i = 0; $i -lt 4; $i++) { $packet[16 + $i] = [byte]$yiOctets[$i] } # yiaddr
     }
-    # siaddr(20-23), giaddr(24-27) stay zero
+    # siaddr(20-23) stays zero
+
+    $giOctets = ConvertTo-IPv4Octets $Request.RelayIP
+    for ($i = 0; $i -lt 4; $i++) { $packet[24 + $i] = [byte]$giOctets[$i] } # giaddr
 
     $macBytes = ConvertFrom-HexString $Request.ClientMac
     [Array]::Copy($macBytes, 0, $packet, 28, 6) # chaddr
@@ -466,7 +594,9 @@ function Read-DhcpPacket {
 
     $xidBytes = [byte[]]@($Bytes[4], $Bytes[5], $Bytes[6], $Bytes[7])
     $xid = ('{0:x2}{1:x2}{2:x2}{3:x2}' -f $xidBytes[0], $xidBytes[1], $xidBytes[2], $xidBytes[3])
+    $flags = (([int]$Bytes[10]) -shl 8) -bor ([int]$Bytes[11])
     $ciaddr = ConvertFrom-UInt32IP ([uint32]((([uint32]$Bytes[12]) -shl 24) -bor (([uint32]$Bytes[13]) -shl 16) -bor (([uint32]$Bytes[14]) -shl 8) -bor ([uint32]$Bytes[15])))
+    $giaddr = ConvertFrom-UInt32IP ([uint32]((([uint32]$Bytes[24]) -shl 24) -bor (([uint32]$Bytes[25]) -shl 16) -bor (([uint32]$Bytes[26]) -shl 8) -bor ([uint32]$Bytes[27])))
     $mac = ('{0:x2}{1:x2}{2:x2}{3:x2}{4:x2}{5:x2}' -f $Bytes[28], $Bytes[29], $Bytes[30], $Bytes[31], $Bytes[32], $Bytes[33])
 
     # --- Option block (TLV, starts after the magic cookie) ---
@@ -498,20 +628,74 @@ function Read-DhcpPacket {
         $serverIdentifier = '{0}.{1}.{2}.{3}' -f $options[54][0], $options[54][1], $options[54][2], $options[54][3]
     }
 
+    # Option 61 (client identifier) takes precedence over chaddr as lease key.
+    $clientId = $null
+    if ($options.ContainsKey(61) -and $options[61].Length -ge 1) {
+        $sb = [System.Text.StringBuilder]::new()
+        foreach ($b in $options[61]) { [void]$sb.Append($b.ToString('x2')) }
+        $clientId = $sb.ToString()
+    }
+
+    $parameterRequestList = $null
+    if ($options.ContainsKey(55) -and $options[55].Length -ge 1) {
+        $prl = [System.Collections.Generic.List[int]]::new()
+        foreach ($b in $options[55]) { $prl.Add([int]$b) }
+        $parameterRequestList = $prl.ToArray()
+    }
+
+    $maxMessageSize = $null
+    if ($options.ContainsKey(57) -and $options[57].Length -eq 2) {
+        $maxMessageSize = (([int]$options[57][0]) -shl 8) -bor ([int]$options[57][1])
+    }
+
     return [PSCustomObject]@{
-        MessageType        = $messageType
-        MessageTypeName    = (Get-DhcpMessageTypeName $messageType)
-        TransactionId      = $xid
-        TransactionIdBytes = $xidBytes
-        ClientMac          = $mac
-        ClientIP           = $ciaddr
-        RequestedIP        = $requestedIP
-        ServerIdentifier   = $serverIdentifier
-        Options            = $options
+        MessageType          = $messageType
+        MessageTypeName      = (Get-DhcpMessageTypeName $messageType)
+        TransactionId        = $xid
+        TransactionIdBytes   = $xidBytes
+        Flags                = $flags
+        BroadcastFlag        = (($flags -band 0x8000) -ne 0)
+        ClientMac            = $mac
+        ClientIP             = $ciaddr
+        RelayIP              = $giaddr
+        ClientId             = $clientId
+        LeaseKey             = $(if ($clientId) { $clientId } else { $mac })
+        RequestedIP          = $requestedIP
+        ServerIdentifier     = $serverIdentifier
+        ParameterRequestList = $parameterRequestList
+        MaxMessageSize       = $maxMessageSize
+        Options              = $options
+    }
+}
+
+function New-DhcpResponseAction {
+    <# Internal helper so every action object carries the same fields. #>
+    [OutputType([psobject])]
+    param(
+        [Parameter(Mandatory)][string]$Action,
+        [string]$ReplyType,
+        [string]$PreferredIP,
+        [bool]$NoAddressLease = $true,
+        [string]$Reason,
+        [string]$State
+    )
+
+    return [PSCustomObject]@{
+        Action         = $Action
+        ReplyType      = $ReplyType
+        PreferredIP    = $PreferredIP
+        NoAddressLease = $NoAddressLease
+        Reason         = $Reason
+        State          = $State
     }
 }
 
 function Get-DhcpResponseAction {
+    <#
+        Decide how to react to a parsed request. DHCPREQUEST is classified into
+        its RFC 2131 4.3.2 client states (SELECTING / INIT-REBOOT /
+        RENEWING-REBINDING) because each state has different reply rules.
+    #>
     [OutputType([psobject])]
     param(
         [Parameter(Mandatory)][psobject]$Config,
@@ -520,32 +704,93 @@ function Get-DhcpResponseAction {
 
     switch ($Request.MessageType) {
         1 {
-            return [PSCustomObject]@{ Action = 'Reply'; ReplyType = 'OFFER'; PreferredIP = $null; NoAddressLease = $false; Reason = $null }
+            # The requested IP (option 50) is only a hint for the offer.
+            return New-DhcpResponseAction -Action 'Reply' -ReplyType 'OFFER' `
+                -PreferredIP $Request.RequestedIP -NoAddressLease $false
         }
         3 {
-            if (-not [string]::IsNullOrEmpty($Request.ServerIdentifier) -and $Request.ServerIdentifier -ne $Config.ServerIdentifier) {
-                return [PSCustomObject]@{ Action = 'Ignore'; ReplyType = $null; PreferredIP = $null; NoAddressLease = $true; Reason = 'request is for another DHCP server' }
+            Remove-ExpiredDhcpState -Config $Config
+            $key = $Request.LeaseKey.ToLower()
+
+            # SELECTING: the client answers an OFFER and names the chosen server.
+            if (-not [string]::IsNullOrEmpty($Request.ServerIdentifier)) {
+                if ($Request.ServerIdentifier -ne $Config.ServerIdentifier) {
+                    return New-DhcpResponseAction -Action 'Forget' `
+                        -Reason 'client selected another DHCP server' -State 'SELECTING'
+                }
+                $preferred = $Request.RequestedIP
+                if ([string]::IsNullOrEmpty($preferred) -and $Request.ClientIP -ne '0.0.0.0') { $preferred = $Request.ClientIP }
+                if ([string]::IsNullOrEmpty($preferred)) {
+                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                        -Reason 'selecting request without a requested address' -State 'SELECTING'
+                }
+                if (-not (Test-IPInRange -Config $Config -IPAddress $preferred)) {
+                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                        -Reason 'requested address is outside the configured range' -State 'SELECTING'
+                }
+                return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
+                    -PreferredIP $preferred -NoAddressLease $false -State 'SELECTING'
             }
 
-            $preferred = $Request.RequestedIP
-            if ([string]::IsNullOrEmpty($preferred) -and $Request.ClientIP -ne '0.0.0.0') { $preferred = $Request.ClientIP }
-            if (-not [string]::IsNullOrEmpty($preferred) -and -not (Test-IPInRange -Config $Config -IPAddress $preferred)) {
-                return [PSCustomObject]@{ Action = 'Reply'; ReplyType = 'NAK'; PreferredIP = $null; NoAddressLease = $true; Reason = 'requested address is outside the configured range' }
+            # INIT-REBOOT: requested IP without a server identifier; only answer
+            # clients we actually know (RFC 2131: otherwise stay silent).
+            if (-not [string]::IsNullOrEmpty($Request.RequestedIP)) {
+                if (-not (Test-IPInRange -Config $Config -IPAddress $Request.RequestedIP)) {
+                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                        -Reason 'requested address is outside the configured range' -State 'INIT-REBOOT'
+                }
+                $recordedIP = $null
+                if ($Config.Leases.ContainsKey($key)) { $recordedIP = $Config.Leases[$key] }
+                elseif ($Config.Offers.ContainsKey($key)) { $recordedIP = $Config.Offers[$key] }
+                if ($null -eq $recordedIP) {
+                    return New-DhcpResponseAction -Action 'Ignore' `
+                        -Reason 'no record of this client' -State 'INIT-REBOOT'
+                }
+                if ($recordedIP -ne $Request.RequestedIP) {
+                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                        -Reason 'requested address does not match the recorded lease' -State 'INIT-REBOOT'
+                }
+                return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
+                    -PreferredIP $Request.RequestedIP -NoAddressLease $false -State 'INIT-REBOOT'
             }
 
-            return [PSCustomObject]@{ Action = 'Reply'; ReplyType = 'ACK'; PreferredIP = $preferred; NoAddressLease = $false; Reason = $null }
+            # RENEWING/REBINDING: the client already uses the address in ciaddr.
+            if ($Request.ClientIP -ne '0.0.0.0') {
+                if (-not (Test-IPInRange -Config $Config -IPAddress $Request.ClientIP)) {
+                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                        -Reason 'client address is outside the configured range' -State 'RENEWING/REBINDING'
+                }
+                if ($Config.Leases.ContainsKey($key) -and $Config.Leases[$key] -ne $Request.ClientIP) {
+                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                        -Reason 'client address does not match the recorded lease' -State 'RENEWING/REBINDING'
+                }
+                # Unknown clients are adopted when the address fits the range,
+                # which is the friendlier behavior for a rescue tool.
+                return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
+                    -PreferredIP $Request.ClientIP -NoAddressLease $false -State 'RENEWING/REBINDING'
+            }
+
+            # Malformed: neither server id, requested IP, nor ciaddr. Leniently
+            # ACK clients we already know; otherwise stay silent.
+            if ($Config.Leases.ContainsKey($key) -or $Config.Offers.ContainsKey($key)) {
+                return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
+                    -NoAddressLease $false -State 'UNSPECIFIED'
+            }
+            return New-DhcpResponseAction -Action 'Ignore' `
+                -Reason 'request without server id, requested address, or client address' -State 'UNSPECIFIED'
         }
         4 {
-            return [PSCustomObject]@{ Action = 'Decline'; ReplyType = $null; PreferredIP = $null; NoAddressLease = $true; Reason = 'client declined offered address' }
+            return New-DhcpResponseAction -Action 'Decline' -Reason 'client declined offered address'
         }
         7 {
-            return [PSCustomObject]@{ Action = 'Release'; ReplyType = $null; PreferredIP = $null; NoAddressLease = $true; Reason = 'client released address' }
+            return New-DhcpResponseAction -Action 'Release' -Reason 'client released address'
         }
         8 {
-            return [PSCustomObject]@{ Action = 'Reply'; ReplyType = 'ACK'; PreferredIP = $null; NoAddressLease = $true; Reason = 'inform does not allocate an address' }
+            return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
+                -Reason 'inform does not allocate an address'
         }
         default {
-            return [PSCustomObject]@{ Action = 'Ignore'; ReplyType = $null; PreferredIP = $null; NoAddressLease = $true; Reason = 'unsupported message type' }
+            return New-DhcpResponseAction -Action 'Ignore' -Reason 'unsupported message type'
         }
     }
 }
@@ -554,12 +799,37 @@ function Get-DhcpResponseAction {
 # Socket I/O & server loop (thin wrappers around the pure logic above)
 # ----------------------------------------------------------------------------
 
-function Send-DhcpBroadcast {
+function Get-DhcpReplyDestination {
+    <#
+        Pick the reply destination per RFC 2131 section 4.1: relayed requests go
+        back through the relay agent (giaddr), a NAK is otherwise broadcast, an
+        established client (ciaddr) is unicast, and everything else is broadcast
+        because a user-space server cannot unicast to a client that has no
+        usable IP address yet (that would require an ARP injection).
+    #>
+    [OutputType([psobject])]
+    param(
+        [Parameter(Mandatory)][psobject]$Request,
+        [Parameter(Mandatory)][ValidateSet('OFFER', 'ACK', 'NAK')][string]$ReplyType
+    )
+
+    if ($Request.RelayIP -ne '0.0.0.0') {
+        return [PSCustomObject]@{ Address = $Request.RelayIP; Port = 67 }
+    }
+    if ($ReplyType -ne 'NAK' -and $Request.ClientIP -ne '0.0.0.0') {
+        return [PSCustomObject]@{ Address = $Request.ClientIP; Port = 68 }
+    }
+    return [PSCustomObject]@{ Address = '255.255.255.255'; Port = 68 }
+}
+
+function Send-DhcpReply {
     param(
         [Parameter(Mandatory)][System.Net.Sockets.UdpClient]$UdpClient,
-        [Parameter(Mandatory)][byte[]]$Bytes
+        [Parameter(Mandatory)][byte[]]$Bytes,
+        [Parameter(Mandatory)][string]$Address,
+        [Parameter(Mandatory)][int]$Port
     )
-    $endpoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Broadcast, 68)
+    $endpoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse($Address), $Port)
     [void]$UdpClient.Send($Bytes, $Bytes.Length, $endpoint)
 }
 
@@ -588,41 +858,49 @@ function Start-DhcpServer {
             try { $request = Read-DhcpPacket -Bytes $data }
             catch { Write-Warning "Ignoring packet from $($remote.Address): $_"; continue }
 
-            Write-Host ("Received {0} (xid={1}) from {2}" -f $request.MessageTypeName, $request.TransactionId, $request.ClientMac)
-
+            $stateNote = ''
             $action = Get-DhcpResponseAction -Config $Config -Request $request
+            if ($action.State) { $stateNote = " [$($action.State)]" }
+            Write-Host ("Received {0}{1} (xid={2}) from {3}" -f $request.MessageTypeName, $stateNote, $request.TransactionId, $request.ClientMac)
+
+            # NB: "continue" inside a switch continues the switch, not the
+            # enclosing while loop, so the loop control stays outside of it.
             switch ($action.Action) {
                 'Ignore' {
                     Write-Host "  -> no reply: $($action.Reason)"
-                    continue
+                }
+                'Forget' {
+                    Remove-DhcpOffer -Config $Config -ClientKey $request.LeaseKey
+                    Write-Host "  -> no reply: $($action.Reason)"
                 }
                 'Decline' {
                     Add-DhcpDecline -Config $Config -Request $request
                     Write-Host "  -> recorded decline"
-                    continue
                 }
                 'Release' {
-                    Remove-DhcpLease -Config $Config -ClientMac $request.ClientMac
+                    Remove-DhcpLease -Config $Config -ClientKey $request.LeaseKey
                     Write-Host "  -> released lease"
-                    continue
                 }
             }
+            if ($action.Action -ne 'Reply') { continue }
 
             if ($NoReply) { Write-Host "  -> no-reply mode, not sending $($action.ReplyType)"; continue }
 
             try {
+                $dest = Get-DhcpReplyDestination -Request $request -ReplyType $action.ReplyType
                 $reply = New-DhcpReplyPacket `
                     -Config $Config `
                     -Request $request `
                     -MessageType $action.ReplyType `
                     -PreferredIP $action.PreferredIP `
                     -NoAddressLease:$action.NoAddressLease
-                Send-DhcpBroadcast -UdpClient $udp -Bytes $reply
+                Send-DhcpReply -UdpClient $udp -Bytes $reply -Address $dest.Address -Port $dest.Port
                 if ($action.NoAddressLease -or $action.ReplyType -eq 'NAK') {
-                    Write-Host ("  -> sent {0}" -f $action.ReplyType)
+                    Write-Host ("  -> sent {0} to {1}:{2}" -f $action.ReplyType, $dest.Address, $dest.Port)
                 }
                 else {
-                    Write-Host ("  -> sent {0}, yiaddr={1}" -f $action.ReplyType, $Config.Leases[$request.ClientMac.ToLower()])
+                    $yiaddr = '{0}.{1}.{2}.{3}' -f $reply[16], $reply[17], $reply[18], $reply[19]
+                    Write-Host ("  -> sent {0} to {1}:{2}, yiaddr={3}" -f $action.ReplyType, $dest.Address, $dest.Port, $yiaddr)
                 }
             }
             catch {
@@ -630,8 +908,9 @@ function Start-DhcpServer {
                 if ($action.ReplyType -eq 'ACK') {
                     try {
                         $nak = New-DhcpReplyPacket -Config $Config -Request $request -MessageType 'NAK' -NoAddressLease
-                        Send-DhcpBroadcast -UdpClient $udp -Bytes $nak
-                        Write-Host "  -> sent NAK"
+                        $nakDest = Get-DhcpReplyDestination -Request $request -ReplyType 'NAK'
+                        Send-DhcpReply -UdpClient $udp -Bytes $nak -Address $nakDest.Address -Port $nakDest.Port
+                        Write-Host ("  -> sent NAK to {0}:{1}" -f $nakDest.Address, $nakDest.Port)
                     }
                     catch {
                         Write-Warning "Failed to send NAK to $($request.ClientMac): $_"
@@ -665,7 +944,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         -DomainName $domainName `
         -ServerIdentifier $serverIdentifier `
         -NetBIOSNameServer $netbiosNameServer `
-        -LeaseTimeSeconds $leaseTimeSeconds
+        -LeaseTimeSeconds $leaseTimeSeconds `
+        -OfferTimeoutSeconds $offerTimeoutSeconds
 
     Start-DhcpServer -Config $config -NoReply:$noreplymode
 }
