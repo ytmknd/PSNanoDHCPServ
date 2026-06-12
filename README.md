@@ -53,6 +53,21 @@ Core RFC 2131 behaviors are implemented:
 | `-netbiosNameServer` | _(none)_       | DHCP option 44. Omitted when not specified.    |
 | `-leaseTimeSeconds`  | `86400`        | DHCP option 51 (lease time), in seconds.       |
 | `-offerTimeoutSeconds` | `60`         | How long a DHCPOFFER reserves an address.      |
+| `-leaseFile`         | _(none)_       | Persist leases to this JSON file and restore them on startup. |
+| `-staticLeases`      | _(none)_       | Static reservations, each `mac-or-clientid=a.b.c.d` (MAC may use `:` or `-`). |
+| `-excludeAddresses`  | _(none)_       | Addresses never handed out: `a.b.c.d` or `a.b.c.d-a.b.c.e` (repeatable). |
+| `-conflictDetection` | off            | Ping an address before offering it; quarantine ones that answer. |
+
+### Lease management
+
+- With `-leaseFile`, the lease database (leases and declined addresses) is written
+  as JSON after every change and restored on startup. Entries that are expired or
+  no longer fit the configuration are dropped during restore.
+- Static reservations always win over dynamic allocation, may live outside the
+  dynamic range, and their addresses are never handed to other clients.
+- Conflict detection probes only fresh allocations (not existing leases, offers,
+  or static reservations); an address that answers the ping is quarantined for
+  one lease time, like a declined address.
 
 ## Requirement
 

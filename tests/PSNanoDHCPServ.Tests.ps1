@@ -759,3 +759,174 @@ Describe 'Renewal times (options 58/59) and packet size' {
         $r.MaxMessageSize | Should -Be 1024
     }
 }
+
+Describe 'Lease persistence' {
+    BeforeEach {
+        $script:now = [datetime]::new(2026, 6, 12, 0, 0, 0, [System.DateTimeKind]::Utc)
+        $script:path = Join-Path $TestDrive 'leases.json'
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+    }
+
+    It 'round-trips leases and declined addresses through a JSON file' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -NowUtc $now | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'bbbbbbbbbbbb' -NowUtc $now | Should -Be '10.0.0.51'
+        $cfg.DeclinedAddresses['10.0.0.52'] = $now.AddSeconds(3600)
+        Save-DhcpLeases -Config $cfg -Path $path
+
+        $fresh = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+        $restored = Restore-DhcpLeases -Config $fresh -Path $path -NowUtc $now
+
+        $restored | Should -Be 2
+        $fresh.Leases['aaaaaaaaaaaa'] | Should -Be '10.0.0.50'
+        $fresh.Leases['bbbbbbbbbbbb'] | Should -Be '10.0.0.51'
+        $fresh.LeaseExpiresAtUtc['aaaaaaaaaaaa'] | Should -Be $cfg.LeaseExpiresAtUtc['aaaaaaaaaaaa']
+        $fresh.DeclinedAddresses.ContainsKey('10.0.0.52') | Should -BeTrue
+    }
+
+    It 'drops leases that are already expired at restore time' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -NowUtc $now | Out-Null
+        Save-DhcpLeases -Config $cfg -Path $path
+
+        $fresh = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+        $restored = Restore-DhcpLeases -Config $fresh -Path $path -NowUtc $now.AddDays(2)
+
+        $restored | Should -Be 0
+        $fresh.Leases.Count | Should -Be 0
+    }
+
+    It 'drops leases that no longer fit the configured range' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -NowUtc $now | Out-Null
+        Save-DhcpLeases -Config $cfg -Path $path
+
+        $moved = New-DhcpServerConfig -ClientIPAddresses '10.0.1.50-10.0.1.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.1.1' -DnsServer '1.1.1.1'
+        $restored = Restore-DhcpLeases -Config $moved -Path $path -NowUtc $now
+
+        $restored | Should -Be 0
+        $moved.Leases.Count | Should -Be 0
+    }
+
+    It 'returns zero when the lease file does not exist' {
+        Restore-DhcpLeases -Config $cfg -Path (Join-Path $TestDrive 'missing.json') | Should -Be 0
+    }
+}
+
+Describe 'Static reservations' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -StaticLeases @('aa:bb:cc:dd:ee:ff=10.0.0.55', '112233445566=192.168.99.10')
+    }
+
+    It 'parses specs and normalizes MAC separators' {
+        $cfg.StaticLeases['aabbccddeeff'] | Should -Be '10.0.0.55'
+        $cfg.StaticLeases['112233445566'] | Should -Be '192.168.99.10'
+    }
+
+    It 'rejects malformed specs' {
+        { New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+                -Router '10.0.0.1' -DnsServer '1.1.1.1' -StaticLeases @('nonsense') } | Should -Throw
+        { New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+                -Router '10.0.0.1' -DnsServer '1.1.1.1' -StaticLeases @('aabbcc=not-an-ip') } | Should -Throw
+    }
+
+    It 'offers the reserved address to its client' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'AABBCCDDEEFF' -Offer | Should -Be '10.0.0.55'
+    }
+
+    It 'reserves a static address even outside the dynamic range' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey '112233445566' | Should -Be '192.168.99.10'
+    }
+
+    It 'never hands a reserved address to a dynamic client' {
+        foreach ($i in 1..10) {
+            $ip = Get-LeasableIPAddress -Config $cfg -ClientKey ('00000000000{0:x}' -f $i)
+            $ip | Should -Not -Be '10.0.0.55'
+        }
+    }
+
+    It 'ACKs a SELECTING request for the reserved address and NAKs any other' {
+        $good = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' `
+                -RequestedIP '10.0.0.55' -ServerIdentifier '10.0.0.1')
+        (Get-DhcpResponseAction -Config $cfg -Request $good).ReplyType | Should -Be 'ACK'
+
+        $bad = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac 'aabbccddeeff' `
+                -RequestedIP '10.0.0.50' -ServerIdentifier '10.0.0.1')
+        (Get-DhcpResponseAction -Config $cfg -Request $bad).ReplyType | Should -Be 'NAK'
+    }
+
+    It 'ACKs a renewing static client outside the dynamic range' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 -Mac '112233445566' `
+                -ClientIP '192.168.99.10')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).ReplyType | Should -Be 'ACK'
+    }
+}
+
+Describe 'Exclusion ranges' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -ExcludeAddresses @('10.0.0.51-10.0.0.52', '10.0.0.54')
+    }
+
+    It 'parses single addresses and ranges' {
+        $cfg.Exclusions.Count | Should -Be 2
+        Test-IPExcluded -Config $cfg -IPAddress '10.0.0.51' | Should -BeTrue
+        Test-IPExcluded -Config $cfg -IPAddress '10.0.0.54' | Should -BeTrue
+        Test-IPExcluded -Config $cfg -IPAddress '10.0.0.53' | Should -BeFalse
+    }
+
+    It 'skips excluded addresses when allocating' {
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'bbbbbbbbbbbb' | Should -Be '10.0.0.53'
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'cccccccccccc' | Should -Be '10.0.0.55'
+    }
+
+    It 'NAKs a request for an excluded address' {
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 3 `
+                -RequestedIP '10.0.0.51' -ServerIdentifier '10.0.0.1')
+        (Get-DhcpResponseAction -Config $cfg -Request $r).ReplyType | Should -Be 'NAK'
+    }
+
+    It 'refuses to commit a lease on an excluded address' {
+        { Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -PreferredIP '10.0.0.51' } | Should -Throw
+    }
+}
+
+Describe 'Conflict detection' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1' `
+            -ConflictDetection
+    }
+
+    It 'skips an address that answers the probe and quarantines it' {
+        Mock Test-IPAddressInUse { $IPAddress -eq '10.0.0.50' }
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -Offer | Should -Be '10.0.0.51'
+        $cfg.DeclinedAddresses.ContainsKey('10.0.0.50') | Should -BeTrue
+    }
+
+    It 'does not probe when conflict detection is disabled' {
+        $plain = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.60' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+        Mock Test-IPAddressInUse { $true }
+        Get-LeasableIPAddress -Config $plain -ClientKey 'aaaaaaaaaaaa' -Offer | Should -Be '10.0.0.50'
+        Should -Invoke Test-IPAddressInUse -Times 0 -Exactly
+    }
+
+    It 'does not probe again when promoting an existing offer' {
+        Mock Test-IPAddressInUse { $false }
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -Offer | Should -Be '10.0.0.50'
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' | Should -Be '10.0.0.50'
+        Should -Invoke Test-IPAddressInUse -Times 1 -Exactly
+    }
+
+    It 'probes a preferred DISCOVER hint and falls back when it is in use' {
+        Mock Test-IPAddressInUse { $IPAddress -eq '10.0.0.53' }
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' -PreferredIP '10.0.0.53' -Offer | Should -Be '10.0.0.50'
+        $cfg.DeclinedAddresses.ContainsKey('10.0.0.53') | Should -BeTrue
+    }
+}

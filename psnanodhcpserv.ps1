@@ -56,6 +56,19 @@ Param(
     # How long a DHCPOFFER reserves an address while waiting for the REQUEST.
     [int]$offerTimeoutSeconds = 60,
 
+    # Persist leases to this JSON file and restore them on startup.
+    [string]$leaseFile,
+
+    # Static reservations, each "mac-or-clientid=a.b.c.d" (MAC may use : or -).
+    [string[]]$staticLeases,
+
+    # Addresses inside the range that must never be handed out:
+    # "a.b.c.d" or "a.b.c.d-a.b.c.e".
+    [string[]]$excludeAddresses,
+
+    # Ping an address before offering it and quarantine ones that answer.
+    [switch]$conflictDetection,
+
     # Listen only and never reply (useful for inspecting DHCP traffic).
     [switch]$noreplymode
 )
@@ -159,6 +172,31 @@ function Get-IPRange {
     return [PSCustomObject]@{ Start = $start; End = $end }
 }
 
+function ConvertTo-StaticLeaseTable {
+    <#
+        Parse static reservation specs ("mac-or-clientid=a.b.c.d") into a
+        hashtable of lowercase hex key -> IP. MACs may use ':' or '-' separators.
+    #>
+    [OutputType([hashtable])]
+    param([string[]]$Specs)
+
+    $table = @{}
+    foreach ($spec in @($Specs)) {
+        if ([string]::IsNullOrWhiteSpace($spec)) { continue }
+        $parts = $spec.Split('=')
+        if ($parts.Count -ne 2) { throw "Invalid static lease (expected 'clientkey=ip'): '$spec'" }
+        $key = $parts[0].Trim().ToLower().Replace(':', '').Replace('-', '')
+        if ($key -notmatch '^[0-9a-f]+$' -or $key.Length % 2 -ne 0 -or $key.Length -eq 0) {
+            throw "Invalid client key in static lease: '$spec'"
+        }
+        $ip = $parts[1].Trim()
+        [void](ConvertTo-IPv4Octets $ip)
+        if ($table.ContainsKey($key)) { throw "Duplicate static lease for client '$key'" }
+        $table[$key] = $ip
+    }
+    return $table
+}
+
 # ----------------------------------------------------------------------------
 # Server configuration & lease allocation
 # ----------------------------------------------------------------------------
@@ -179,7 +217,11 @@ function New-DhcpServerConfig {
         [string]$ServerIdentifier,
         [string]$NetBIOSNameServer,
         [int]$LeaseTimeSeconds = 86400,
-        [int]$OfferTimeoutSeconds = 60
+        [int]$OfferTimeoutSeconds = 60,
+        [string]$LeaseFile,
+        [string[]]$StaticLeases,
+        [string[]]$ExcludeAddresses,
+        [switch]$ConflictDetection
     )
 
     $range = Get-IPRange $ClientIPAddresses
@@ -206,6 +248,11 @@ function New-DhcpServerConfig {
     if ($LeaseTimeSeconds -le 0) { throw "LeaseTimeSeconds must be positive." }
     if ($OfferTimeoutSeconds -le 0) { throw "OfferTimeoutSeconds must be positive." }
 
+    $staticTable = ConvertTo-StaticLeaseTable -Specs $StaticLeases
+    $exclusions = @(foreach ($spec in @($ExcludeAddresses)) {
+            if (-not [string]::IsNullOrWhiteSpace($spec)) { Get-IPRange $spec }
+        })
+
     return [PSCustomObject]@{
         RangeStart          = $range.Start
         RangeEnd            = $range.End
@@ -217,11 +264,74 @@ function New-DhcpServerConfig {
         NetBIOSNameServer   = $NetBIOSNameServer
         LeaseTimeSeconds    = $LeaseTimeSeconds
         OfferTimeoutSeconds = $OfferTimeoutSeconds
+        LeaseFile           = $(if ([string]::IsNullOrEmpty($LeaseFile)) { $null } else { $LeaseFile })
+        StaticLeases        = $staticTable
+        Exclusions          = $exclusions
+        ConflictDetection   = [bool]$ConflictDetection
         Leases              = @{}
         LeaseExpiresAtUtc   = @{}
         Offers              = @{}
         OfferExpiresAtUtc   = @{}
         DeclinedAddresses   = @{}
+    }
+}
+
+function Test-IPExcluded {
+    <# Return $true when the address falls inside a configured exclusion range. #>
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][psobject]$Config,
+        [Parameter(Mandatory)][string]$IPAddress
+    )
+
+    $value = ConvertTo-UInt32IP $IPAddress
+    foreach ($ex in $Config.Exclusions) {
+        if ($value -ge $ex.Start -and $value -le $ex.End) { return $true }
+    }
+    return $false
+}
+
+function Test-AddressUsableByClient {
+    <#
+        Return $true when this server may hand the address to this client: the
+        client's static reservation when one exists, otherwise any in-range,
+        non-excluded address that is not reserved for someone else.
+    #>
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][psobject]$Config,
+        [Parameter(Mandatory)][string]$ClientKey,
+        [Parameter(Mandatory)][string]$IPAddress
+    )
+
+    $key = $ClientKey.ToLower()
+    if ($Config.StaticLeases.ContainsKey($key)) {
+        return $IPAddress -eq $Config.StaticLeases[$key]
+    }
+    if (-not (Test-IPInRange -Config $Config -IPAddress $IPAddress)) { return $false }
+    if (Test-IPExcluded -Config $Config -IPAddress $IPAddress) { return $false }
+    foreach ($reserved in $Config.StaticLeases.Values) {
+        if ($reserved -eq $IPAddress) { return $false }
+    }
+    return $true
+}
+
+function Test-IPAddressInUse {
+    <#
+        Probe an address with a single ping before offering it (conflict
+        detection). Probe failures never block allocation.
+    #>
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][string]$IPAddress,
+        [int]$TimeoutSeconds = 1
+    )
+
+    try {
+        return [bool](Test-Connection -TargetName $IPAddress -Count 1 -TimeoutSeconds $TimeoutSeconds -Quiet -ErrorAction Stop)
+    }
+    catch {
+        return $false
     }
 }
 
@@ -285,6 +395,17 @@ function Get-LeasableIPAddress {
     Remove-ExpiredDhcpState -Config $Config -NowUtc $NowUtc
 
     $key = $ClientKey.ToLower()
+
+    # A static reservation always wins, even over previously recorded state.
+    if ($Config.StaticLeases.ContainsKey($key)) {
+        $static = $Config.StaticLeases[$key]
+        if (-not $Offer -and -not [string]::IsNullOrEmpty($PreferredIP) -and $PreferredIP -ne $static) {
+            throw "Client has a static reservation for $static"
+        }
+        Set-DhcpAllocation -Config $Config -ClientKey $key -IPAddress $static -Offer:$Offer -NowUtc $NowUtc
+        return $static
+    }
+
     if ($Config.Leases.ContainsKey($key)) {
         if (-not $Offer -and -not [string]::IsNullOrEmpty($PreferredIP) -and $Config.Leases[$key] -ne $PreferredIP) {
             throw "Client already has a different lease: $($Config.Leases[$key])"
@@ -316,11 +437,19 @@ function Get-LeasableIPAddress {
     foreach ($ip in $Config.Leases.Values) { [void]$used.Add($ip) }
     foreach ($ip in $Config.Offers.Values) { [void]$used.Add($ip) }
     foreach ($ip in $Config.DeclinedAddresses.Keys) { [void]$used.Add($ip) }
+    foreach ($ip in $Config.StaticLeases.Values) { [void]$used.Add($ip) }
 
     if (-not [string]::IsNullOrEmpty($PreferredIP)) {
         [void](ConvertTo-IPv4Octets $PreferredIP)
         $inRange = Test-IPInRange -Config $Config -IPAddress $PreferredIP
-        if ($inRange -and -not $used.Contains($PreferredIP)) {
+        $available = $inRange -and -not $used.Contains($PreferredIP) -and
+            -not (Test-IPExcluded -Config $Config -IPAddress $PreferredIP)
+        if ($available -and $Offer -and $Config.ConflictDetection -and (Test-IPAddressInUse -IPAddress $PreferredIP)) {
+            $Config.DeclinedAddresses[$PreferredIP] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
+            [void]$used.Add($PreferredIP)
+            $available = $false
+        }
+        if ($available) {
             Set-DhcpAllocation -Config $Config -ClientKey $key -IPAddress $PreferredIP -Offer:$Offer -NowUtc $NowUtc
             return $PreferredIP
         }
@@ -334,9 +463,15 @@ function Get-LeasableIPAddress {
 
     for ($value = $Config.RangeStart; $value -le $Config.RangeEnd; $value++) {
         $ipStr = ConvertFrom-UInt32IP $value
-        if (-not $used.Contains($ipStr)) {
-            Set-DhcpAllocation -Config $Config -ClientKey $key -IPAddress $ipStr -Offer:$Offer -NowUtc $NowUtc
-            return $ipStr
+        if (-not $used.Contains($ipStr) -and -not (Test-IPExcluded -Config $Config -IPAddress $ipStr)) {
+            if ($Offer -and $Config.ConflictDetection -and (Test-IPAddressInUse -IPAddress $ipStr)) {
+                # Someone is already using this address; quarantine it like a decline.
+                $Config.DeclinedAddresses[$ipStr] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
+            }
+            else {
+                Set-DhcpAllocation -Config $Config -ClientKey $key -IPAddress $ipStr -Offer:$Offer -NowUtc $NowUtc
+                return $ipStr
+            }
         }
         if ($value -eq [uint32]::MaxValue) { break } # guard against $value++ wrap-around
     }
@@ -359,6 +494,8 @@ function Set-DhcpAllocation {
         $Config.OfferExpiresAtUtc[$ClientKey] = $NowUtc.AddSeconds($Config.OfferTimeoutSeconds)
     }
     else {
+        $Config.Offers.Remove($ClientKey)
+        $Config.OfferExpiresAtUtc.Remove($ClientKey)
         $Config.Leases[$ClientKey] = $IPAddress
         $Config.LeaseExpiresAtUtc[$ClientKey] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
     }
@@ -410,6 +547,98 @@ function Add-DhcpDecline {
     if (-not [string]::IsNullOrEmpty($declinedIP) -and (Test-IPInRange -Config $Config -IPAddress $declinedIP)) {
         $Config.DeclinedAddresses[$declinedIP] = $NowUtc.AddSeconds($Config.LeaseTimeSeconds)
     }
+}
+
+# ----------------------------------------------------------------------------
+# Lease persistence
+# ----------------------------------------------------------------------------
+
+function ConvertTo-UtcDateTime {
+    <# Normalize the string-or-datetime values that ConvertFrom-Json produces. #>
+    [OutputType([datetime])]
+    param([Parameter(Mandatory)]$Value)
+
+    $dt = if ($Value -is [datetime]) { $Value }
+    else {
+        [datetime]::Parse([string]$Value, [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::RoundtripKind)
+    }
+    if ($dt.Kind -eq [System.DateTimeKind]::Local) { return $dt.ToUniversalTime() }
+    if ($dt.Kind -eq [System.DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($dt, [System.DateTimeKind]::Utc) }
+    return $dt
+}
+
+function Save-DhcpLeases {
+    <#
+        Persist leases and declined addresses as JSON. Offers are deliberately
+        not persisted: they live shorter than any plausible server restart.
+    #>
+    param(
+        [Parameter(Mandatory)][psobject]$Config,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    $doc = [ordered]@{
+        version    = 1
+        savedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+        leases     = @(foreach ($key in @($Config.Leases.Keys | Sort-Object)) {
+                [ordered]@{
+                    key          = $key
+                    ip           = $Config.Leases[$key]
+                    expiresAtUtc = $Config.LeaseExpiresAtUtc[$key].ToString('o')
+                }
+            })
+        declined   = @(foreach ($ip in @($Config.DeclinedAddresses.Keys | Sort-Object)) {
+                [ordered]@{
+                    ip           = $ip
+                    expiresAtUtc = $Config.DeclinedAddresses[$ip].ToString('o')
+                }
+            })
+    }
+
+    # Write to a temp file first so a crash cannot truncate the lease database.
+    $tmp = "$Path.tmp"
+    $doc | ConvertTo-Json -Depth 4 | Set-Content -Path $tmp -Encoding utf8
+    Move-Item -Path $tmp -Destination $Path -Force
+}
+
+function Restore-DhcpLeases {
+    <#
+        Load a lease file written by Save-DhcpLeases, dropping entries that are
+        expired or no longer valid under the current configuration (range,
+        exclusions, or static reservations may have changed). Returns the
+        number of leases restored.
+    #>
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory)][psobject]$Config,
+        [Parameter(Mandatory)][string]$Path,
+        [datetime]$NowUtc = (Get-Date).ToUniversalTime()
+    )
+
+    if (-not (Test-Path -Path $Path)) { return 0 }
+    $doc = Get-Content -Path $Path -Raw | ConvertFrom-Json
+
+    $restored = 0
+    foreach ($entry in @($doc.leases)) {
+        if (-not $entry -or [string]::IsNullOrEmpty($entry.key) -or
+            [string]::IsNullOrEmpty([string]$entry.ip) -or $null -eq $entry.expiresAtUtc) { continue }
+        $expires = ConvertTo-UtcDateTime $entry.expiresAtUtc
+        if ($expires -le $NowUtc) { continue }
+        if (-not (Test-AddressUsableByClient -Config $Config -ClientKey $entry.key -IPAddress $entry.ip)) { continue }
+        $key = ([string]$entry.key).ToLower()
+        $Config.Leases[$key] = [string]$entry.ip
+        $Config.LeaseExpiresAtUtc[$key] = $expires
+        $restored++
+    }
+    foreach ($entry in @($doc.declined)) {
+        if (-not $entry -or [string]::IsNullOrEmpty([string]$entry.ip) -or $null -eq $entry.expiresAtUtc) { continue }
+        $expires = ConvertTo-UtcDateTime $entry.expiresAtUtc
+        if ($expires -le $NowUtc) { continue }
+        if (-not (Test-IPInRange -Config $Config -IPAddress $entry.ip)) { continue }
+        $Config.DeclinedAddresses[[string]$entry.ip] = $expires
+    }
+    return $restored
 }
 
 # ----------------------------------------------------------------------------
@@ -724,9 +953,9 @@ function Get-DhcpResponseAction {
                     return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
                         -Reason 'selecting request without a requested address' -State 'SELECTING'
                 }
-                if (-not (Test-IPInRange -Config $Config -IPAddress $preferred)) {
+                if (-not (Test-AddressUsableByClient -Config $Config -ClientKey $key -IPAddress $preferred)) {
                     return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
-                        -Reason 'requested address is outside the configured range' -State 'SELECTING'
+                        -Reason 'requested address is not usable by this client' -State 'SELECTING'
                 }
                 return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
                     -PreferredIP $preferred -NoAddressLease $false -State 'SELECTING'
@@ -735,20 +964,23 @@ function Get-DhcpResponseAction {
             # INIT-REBOOT: requested IP without a server identifier; only answer
             # clients we actually know (RFC 2131: otherwise stay silent).
             if (-not [string]::IsNullOrEmpty($Request.RequestedIP)) {
-                if (-not (Test-IPInRange -Config $Config -IPAddress $Request.RequestedIP)) {
+                if (-not (Test-AddressUsableByClient -Config $Config -ClientKey $key -IPAddress $Request.RequestedIP)) {
                     return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
-                        -Reason 'requested address is outside the configured range' -State 'INIT-REBOOT'
+                        -Reason 'requested address is not usable by this client' -State 'INIT-REBOOT'
                 }
-                $recordedIP = $null
-                if ($Config.Leases.ContainsKey($key)) { $recordedIP = $Config.Leases[$key] }
-                elseif ($Config.Offers.ContainsKey($key)) { $recordedIP = $Config.Offers[$key] }
-                if ($null -eq $recordedIP) {
-                    return New-DhcpResponseAction -Action 'Ignore' `
-                        -Reason 'no record of this client' -State 'INIT-REBOOT'
-                }
-                if ($recordedIP -ne $Request.RequestedIP) {
-                    return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
-                        -Reason 'requested address does not match the recorded lease' -State 'INIT-REBOOT'
+                # A static reservation counts as a record of the client.
+                if (-not $Config.StaticLeases.ContainsKey($key)) {
+                    $recordedIP = $null
+                    if ($Config.Leases.ContainsKey($key)) { $recordedIP = $Config.Leases[$key] }
+                    elseif ($Config.Offers.ContainsKey($key)) { $recordedIP = $Config.Offers[$key] }
+                    if ($null -eq $recordedIP) {
+                        return New-DhcpResponseAction -Action 'Ignore' `
+                            -Reason 'no record of this client' -State 'INIT-REBOOT'
+                    }
+                    if ($recordedIP -ne $Request.RequestedIP) {
+                        return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
+                            -Reason 'requested address does not match the recorded lease' -State 'INIT-REBOOT'
+                    }
                 }
                 return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
                     -PreferredIP $Request.RequestedIP -NoAddressLease $false -State 'INIT-REBOOT'
@@ -756,11 +988,12 @@ function Get-DhcpResponseAction {
 
             # RENEWING/REBINDING: the client already uses the address in ciaddr.
             if ($Request.ClientIP -ne '0.0.0.0') {
-                if (-not (Test-IPInRange -Config $Config -IPAddress $Request.ClientIP)) {
+                if (-not (Test-AddressUsableByClient -Config $Config -ClientKey $key -IPAddress $Request.ClientIP)) {
                     return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
-                        -Reason 'client address is outside the configured range' -State 'RENEWING/REBINDING'
+                        -Reason 'client address is not usable by this client' -State 'RENEWING/REBINDING'
                 }
-                if ($Config.Leases.ContainsKey($key) -and $Config.Leases[$key] -ne $Request.ClientIP) {
+                if (-not $Config.StaticLeases.ContainsKey($key) -and
+                    $Config.Leases.ContainsKey($key) -and $Config.Leases[$key] -ne $Request.ClientIP) {
                     return New-DhcpResponseAction -Action 'Reply' -ReplyType 'NAK' `
                         -Reason 'client address does not match the recorded lease' -State 'RENEWING/REBINDING'
                 }
@@ -772,7 +1005,8 @@ function Get-DhcpResponseAction {
 
             # Malformed: neither server id, requested IP, nor ciaddr. Leniently
             # ACK clients we already know; otherwise stay silent.
-            if ($Config.Leases.ContainsKey($key) -or $Config.Offers.ContainsKey($key)) {
+            if ($Config.Leases.ContainsKey($key) -or $Config.Offers.ContainsKey($key) -or
+                $Config.StaticLeases.ContainsKey($key)) {
                 return New-DhcpResponseAction -Action 'Reply' -ReplyType 'ACK' `
                     -NoAddressLease $false -State 'UNSPECIFIED'
             }
@@ -848,7 +1082,21 @@ function Start-DhcpServer {
     Write-Host ("  Mask   : {0}" -f $Config.SubnetMask)
     Write-Host ("  Router : {0}" -f $Config.Router)
     Write-Host ("  DNS    : {0}" -f $Config.DnsServer)
+    if ($Config.StaticLeases.Count -gt 0) { Write-Host ("  Static : {0} reservation(s)" -f $Config.StaticLeases.Count) }
+    if ($Config.Exclusions.Count -gt 0) { Write-Host ("  Excl.  : {0} exclusion range(s)" -f $Config.Exclusions.Count) }
+    if ($Config.ConflictDetection) { Write-Host "  Probe  : conflict detection enabled" }
     if ($NoReply) { Write-Host "  Mode   : no-reply (listening only)" }
+
+    if ($Config.LeaseFile) {
+        Write-Host ("  Leases : {0}" -f $Config.LeaseFile)
+        try {
+            $restored = Restore-DhcpLeases -Config $Config -Path $Config.LeaseFile
+            if ($restored -gt 0) { Write-Host ("  Restored {0} lease(s)" -f $restored) }
+        }
+        catch {
+            Write-Warning "Failed to restore leases from $($Config.LeaseFile): $_"
+        }
+    }
 
     try {
         while ($true) {
@@ -882,6 +1130,10 @@ function Start-DhcpServer {
                     Write-Host "  -> released lease"
                 }
             }
+            if ($Config.LeaseFile -and $action.Action -in 'Decline', 'Release') {
+                try { Save-DhcpLeases -Config $Config -Path $Config.LeaseFile }
+                catch { Write-Warning "Failed to save leases: $_" }
+            }
             if ($action.Action -ne 'Reply') { continue }
 
             if ($NoReply) { Write-Host "  -> no-reply mode, not sending $($action.ReplyType)"; continue }
@@ -901,6 +1153,10 @@ function Start-DhcpServer {
                 else {
                     $yiaddr = '{0}.{1}.{2}.{3}' -f $reply[16], $reply[17], $reply[18], $reply[19]
                     Write-Host ("  -> sent {0} to {1}:{2}, yiaddr={3}" -f $action.ReplyType, $dest.Address, $dest.Port, $yiaddr)
+                }
+                if ($Config.LeaseFile -and $action.ReplyType -eq 'ACK' -and -not $action.NoAddressLease) {
+                    try { Save-DhcpLeases -Config $Config -Path $Config.LeaseFile }
+                    catch { Write-Warning "Failed to save leases: $_" }
                 }
             }
             catch {
@@ -945,7 +1201,11 @@ if ($MyInvocation.InvocationName -ne '.') {
         -ServerIdentifier $serverIdentifier `
         -NetBIOSNameServer $netbiosNameServer `
         -LeaseTimeSeconds $leaseTimeSeconds `
-        -OfferTimeoutSeconds $offerTimeoutSeconds
+        -OfferTimeoutSeconds $offerTimeoutSeconds `
+        -LeaseFile $leaseFile `
+        -StaticLeases $staticLeases `
+        -ExcludeAddresses $excludeAddresses `
+        -ConflictDetection:$conflictDetection
 
     Start-DhcpServer -Config $config -NoReply:$noreplymode
 }
