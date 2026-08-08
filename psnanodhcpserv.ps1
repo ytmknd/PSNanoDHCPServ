@@ -69,6 +69,28 @@ Param(
     # Ping an address before offering it and quarantine ones that answer.
     [switch]$conflictDetection,
 
+    # Extra options not covered by a named parameter, each "code=type:value"
+    # (e.g. "42=ip-list:10.0.0.5", "121=classless-routes:10.0.1.0/24=10.0.0.1").
+    # Supported types: ip, ip-list, uint16, uint32, int32, byte, string, hex,
+    # domain-list, classless-routes.
+    [string[]]$customOptions,
+
+    # PXE/network boot: next-server address (siaddr) and boot file name
+    # (BOOTP 'file' field + option 67); TFTP server name is sent as option 66.
+    [string]$nextServer,
+    [string]$bootFile,
+    [string]$tftpServerName,
+
+    # Path to a JSON file describing one or more scopes; when given, all of
+    # the positional/scope parameters above are ignored in favor of the file.
+    [string]$configFile,
+
+    # Append a plain-text log (INFO/WARN/ERROR) alongside the console output.
+    [string]$logFile,
+
+    # Periodically write a JSON snapshot of leases/offers/stats to this path.
+    [string]$statusFile,
+
     # Listen only and never reply (useful for inspecting DHCP traffic).
     [switch]$noreplymode
 )
@@ -94,6 +116,10 @@ $script:MagicCookie = [byte[]]@(0x63, 0x82, 0x53, 0x63)
 
 # A DHCP packet sized to the default minimum maximum DHCP message size.
 $script:PacketSize = 576
+
+# Set by the Ctrl+C handler registered in Start-DhcpServer; polled by the
+# receive loop so the blocking UDP read can still be interrupted promptly.
+$script:ShutdownRequested = $false
 
 # ----------------------------------------------------------------------------
 # IPv4 helpers (pure)
@@ -148,6 +174,124 @@ function ConvertFrom-HexString {
         $bytes[$i] = [Convert]::ToByte($Hex.Substring($i * 2, 2), 16)
     }
     return , $bytes
+}
+
+function ConvertTo-IPv4ListBytes {
+    <#
+        Encode one or more IPv4 addresses as concatenated 4-byte groups. Accepts
+        either an array of address strings or a single comma-separated string
+        (whitespace around entries is trimmed). Used both for single-address
+        DHCP options and for options that legitimately carry a list (e.g. DNS
+        servers, routers, NTP servers).
+    #>
+    [OutputType([byte[]])]
+    param([Parameter(Mandatory)]$Value)
+
+    $entries = if ($Value -is [array]) { $Value } else { ([string]$Value) -split ',' }
+    $bytes = [System.Collections.Generic.List[byte]]::new()
+    foreach ($entry in $entries) {
+        $ip = ([string]$entry).Trim()
+        if ([string]::IsNullOrEmpty($ip)) { continue }
+        $bytes.AddRange([byte[]](ConvertTo-IPv4Octets $ip))
+    }
+    if ($bytes.Count -eq 0) { throw "At least one IPv4 address is required." }
+    return , $bytes.ToArray()
+}
+
+function ConvertTo-UInt32Bytes {
+    <# Encode an unsigned 32-bit integer as 4 big-endian bytes. #>
+    [OutputType([byte[]])]
+    param([Parameter(Mandatory)]$Value)
+    $v = [uint32]$Value
+    return , [byte[]]@(
+        [byte](($v -shr 24) -band 0xFF), [byte](($v -shr 16) -band 0xFF),
+        [byte](($v -shr 8) -band 0xFF), [byte]($v -band 0xFF)
+    )
+}
+
+function ConvertTo-UInt16Bytes {
+    <# Encode an unsigned 16-bit integer as 2 big-endian bytes. #>
+    [OutputType([byte[]])]
+    param([Parameter(Mandatory)]$Value)
+    $v = [uint16]$Value
+    return , [byte[]]@([byte](($v -shr 8) -band 0xFF), [byte]($v -band 0xFF))
+}
+
+function ConvertTo-Int32Bytes {
+    <#
+        Encode a signed 32-bit integer as 4 big-endian bytes. Kept separate
+        from ConvertTo-UInt32Bytes: casting a negative value to [uint32] throws
+        an OverflowException, but options like the time offset (2) are signed.
+    #>
+    [OutputType([byte[]])]
+    param([Parameter(Mandatory)]$Value)
+    $v = [int32]$Value
+    return , [byte[]]@(
+        [byte](($v -shr 24) -band 0xFF), [byte](($v -shr 16) -band 0xFF),
+        [byte](($v -shr 8) -band 0xFF), [byte]($v -band 0xFF)
+    )
+}
+
+function ConvertTo-DomainListBytes {
+    <#
+        Encode one or more domain names as uncompressed RFC 1035 labels for
+        the domain search list option (119, RFC 3397). Accepts an array or a
+        comma-separated string. Compression is intentionally not implemented;
+        uncompressed labels are valid per RFC 3397, though a few very old
+        clients (pre-Vista Windows) require compression to parse this option.
+    #>
+    [OutputType([byte[]])]
+    param([Parameter(Mandatory)]$Value)
+
+    $domains = if ($Value -is [array]) { $Value } else { ([string]$Value) -split ',' }
+    $bytes = [System.Collections.Generic.List[byte]]::new()
+    foreach ($domain in $domains) {
+        $name = ([string]$domain).Trim()
+        if ([string]::IsNullOrEmpty($name)) { continue }
+        foreach ($label in $name.Split('.')) {
+            $labelBytes = [System.Text.Encoding]::ASCII.GetBytes($label)
+            if ($labelBytes.Length -eq 0 -or $labelBytes.Length -gt 63) {
+                throw "Invalid DNS label in domain search entry: '$name'"
+            }
+            $bytes.Add([byte]$labelBytes.Length)
+            $bytes.AddRange($labelBytes)
+        }
+        $bytes.Add([byte]0)
+    }
+    if ($bytes.Count -eq 0) { throw "At least one domain name is required." }
+    return , $bytes.ToArray()
+}
+
+function ConvertTo-ClasslessRouteBytes {
+    <#
+        Encode one or more classless static routes for option 121 (RFC 3442).
+        Each entry has the form "network/prefix=gateway"; entries are
+        comma-separated when passed as a single string. Wire format per route:
+        [prefix length byte][significant octets of the network][4-byte gateway].
+        Host bits beyond the prefix are ignored rather than rejected.
+    #>
+    [OutputType([byte[]])]
+    param([Parameter(Mandatory)]$Value)
+
+    $entries = if ($Value -is [array]) { $Value } else { ([string]$Value) -split ',' }
+    $bytes = [System.Collections.Generic.List[byte]]::new()
+    foreach ($entry in $entries) {
+        $spec = ([string]$entry).Trim()
+        if ([string]::IsNullOrEmpty($spec)) { continue }
+        if ($spec -notmatch '^(?<net>[^/]+)/(?<prefix>\d{1,2})=(?<gw>.+)$') {
+            throw "Invalid classless static route (expected 'network/prefix=gateway'): '$spec'"
+        }
+        $prefix = [int]$Matches.prefix
+        if ($prefix -lt 0 -or $prefix -gt 32) { throw "Invalid prefix length in route '$spec'" }
+        $netOctets = ConvertTo-IPv4Octets $Matches.net.Trim()
+        $gwOctets = ConvertTo-IPv4Octets $Matches.gw.Trim()
+        $significantOctets = [int][math]::Ceiling($prefix / 8)
+        $bytes.Add([byte]$prefix)
+        for ($i = 0; $i -lt $significantOctets; $i++) { $bytes.Add([byte]$netOctets[$i]) }
+        $bytes.AddRange([byte[]]$gwOctets)
+    }
+    if ($bytes.Count -eq 0) { throw "At least one classless static route is required." }
+    return , $bytes.ToArray()
 }
 
 function Get-IPRange {
@@ -221,18 +365,34 @@ function New-DhcpServerConfig {
         [string]$LeaseFile,
         [string[]]$StaticLeases,
         [string[]]$ExcludeAddresses,
-        [switch]$ConflictDetection
+        [switch]$ConflictDetection,
+        [string[]]$CustomOptions,
+        [string]$NextServer,
+        [string]$BootFile,
+        [string]$TftpServerName
     )
 
     $range = Get-IPRange $ClientIPAddresses
     [void](ConvertTo-IPv4Octets $SubnetMask)
-    [void](ConvertTo-IPv4Octets $Router)
-    [void](ConvertTo-IPv4Octets $DnsServer)
+
+    # Router/DnsServer may each be a comma-separated list (options 3/6 support
+    # multiple addresses); every entry is validated individually.
+    foreach ($entry in ($Router -split ',')) {
+        $trimmed = $entry.Trim()
+        if ([string]::IsNullOrEmpty($trimmed)) { throw "Router list contains an empty entry: '$Router'" }
+        [void](ConvertTo-IPv4Octets $trimmed)
+    }
+    foreach ($entry in ($DnsServer -split ',')) {
+        $trimmed = $entry.Trim()
+        if ([string]::IsNullOrEmpty($trimmed)) { throw "DNS server list contains an empty entry: '$DnsServer'" }
+        [void](ConvertTo-IPv4Octets $trimmed)
+    }
 
     if ([string]::IsNullOrEmpty($ServerIdentifier)) {
-        # Without an explicit identifier, fall back to the gateway address, which
-        # in small rescue setups is usually the machine running this server.
-        $ServerIdentifier = $Router
+        # Without an explicit identifier, fall back to the first router address
+        # (option 54 is a single IP even when Router carries a list), which in
+        # small rescue setups is usually the machine running this server.
+        $ServerIdentifier = ($Router -split ',')[0].Trim()
     }
     else {
         [void](ConvertTo-IPv4Octets $ServerIdentifier)
@@ -252,6 +412,18 @@ function New-DhcpServerConfig {
     $exclusions = @(foreach ($spec in @($ExcludeAddresses)) {
             if (-not [string]::IsNullOrWhiteSpace($spec)) { Get-IPRange $spec }
         })
+    $customOptionList = ConvertTo-CustomOptionList -Specs $CustomOptions
+
+    if (-not [string]::IsNullOrEmpty($NextServer)) { [void](ConvertTo-IPv4Octets $NextServer) } else { $NextServer = $null }
+    if (-not [string]::IsNullOrEmpty($BootFile)) {
+        if ([System.Text.Encoding]::ASCII.GetByteCount($BootFile) -gt 127) {
+            throw "BootFile exceeds the 127-byte BOOTP 'file' field: '$BootFile'"
+        }
+    }
+    else {
+        $BootFile = $null
+    }
+    if ([string]::IsNullOrEmpty($TftpServerName)) { $TftpServerName = $null }
 
     return [PSCustomObject]@{
         RangeStart          = $range.Start
@@ -268,12 +440,41 @@ function New-DhcpServerConfig {
         StaticLeases        = $staticTable
         Exclusions          = $exclusions
         ConflictDetection   = [bool]$ConflictDetection
+        CustomOptions       = $customOptionList
+        NextServer          = $NextServer
+        BootFile            = $BootFile
+        TftpServerName      = $TftpServerName
         Leases              = @{}
         LeaseExpiresAtUtc   = @{}
         Offers              = @{}
         OfferExpiresAtUtc   = @{}
         DeclinedAddresses   = @{}
     }
+}
+
+function ConvertTo-CustomOptionList {
+    <#
+        Parse "-CustomOptions" specs ("code=type:value") into an ordered list of
+        {Code;Type;Value}. Each spec is validated immediately by round-tripping
+        it through New-DhcpOption, which also rejects an unrecognized -Type.
+    #>
+    [OutputType([psobject[]])]
+    param([string[]]$Specs)
+
+    $result = @()
+    foreach ($spec in @($Specs)) {
+        if ([string]::IsNullOrWhiteSpace($spec)) { continue }
+        if ($spec -notmatch '^(?<code>\d{1,3})=(?<type>[a-z0-9-]+):(?<value>.*)$') {
+            throw "Invalid custom option (expected 'code=type:value'): '$spec'"
+        }
+        $code = [int]$Matches.code
+        if ($code -lt 1 -or $code -gt 254) { throw "Custom option code out of range (1-254): '$spec'" }
+        $type = $Matches.type
+        $value = $Matches.value
+        [void](New-DhcpOption -Code $code -Value $value -Type $type)
+        $result += [PSCustomObject]@{ Code = $code; Type = $type; Value = $value }
+    }
+    return , $result
 }
 
 function Test-IPExcluded {
@@ -642,36 +843,166 @@ function Restore-DhcpLeases {
 }
 
 # ----------------------------------------------------------------------------
+# Multi-scope configuration (config file support)
+# ----------------------------------------------------------------------------
+
+function Get-ScopeLeaseFilePath {
+    <#
+        Derive a per-scope lease file path so multiple scopes sharing one
+        server process never clobber each other's lease database. With a
+        single scope the path is returned unchanged; otherwise a 1-based
+        scope number is inserted before the extension (e.g. "leases.json" ->
+        "leases.1.json" for the first of several scopes).
+    #>
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][int]$Index,
+        [Parameter(Mandatory)][int]$Count
+    )
+
+    if ($Count -le 1) { return $Path }
+
+    $dir = [System.IO.Path]::GetDirectoryName($Path)
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $ext = [System.IO.Path]::GetExtension($Path)
+    $fileName = '{0}.{1}{2}' -f $name, ($Index + 1), $ext
+    if ([string]::IsNullOrEmpty($dir)) { return $fileName }
+    return Join-Path $dir $fileName
+}
+
+function Read-DhcpServerConfigFile {
+    <#
+        Load a JSON config file describing one or more DHCP scopes. Top-level
+        keys (everything except "scopes") act as defaults applied to every
+        scope; a matching key inside a scope object overrides the default.
+        Key names match the script's CLI parameter names (clientIPAddresses,
+        subnetMask, defaultGatewayAddress, dnsServerAddress, ...), not the
+        New-DhcpServerConfig parameter names. Returns an array of Config
+        objects, one per scope, in file order.
+    #>
+    [OutputType([psobject[]])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $doc = Get-Content -Path $Path -Raw | ConvertFrom-Json
+    $scopeDefs = @($doc.scopes)
+    if ($scopeDefs.Count -eq 0) { throw "Config file must define at least one scope: '$Path'" }
+
+    $globalProps = @($doc.PSObject.Properties | Where-Object { $_.Name -ne 'scopes' })
+
+    $scopes = @()
+    for ($i = 0; $i -lt $scopeDefs.Count; $i++) {
+        $merged = @{}
+        foreach ($p in $globalProps) { $merged[$p.Name] = $p.Value }
+        foreach ($p in $scopeDefs[$i].PSObject.Properties) { $merged[$p.Name] = $p.Value }
+
+        $leaseFile = $null
+        if ($merged.ContainsKey('leaseFile') -and -not [string]::IsNullOrEmpty([string]$merged['leaseFile'])) {
+            # Only auto-suffix a lease file inherited from the global default;
+            # a scope that names its own file gets exactly that file.
+            $isGlobalOnly = -not ($scopeDefs[$i].PSObject.Properties.Name -contains 'leaseFile')
+            $leaseFile = if ($isGlobalOnly) {
+                Get-ScopeLeaseFilePath -Path ([string]$merged['leaseFile']) -Index $i -Count $scopeDefs.Count
+            }
+            else {
+                [string]$merged['leaseFile']
+            }
+        }
+
+        $scopes += New-DhcpServerConfig `
+            -ClientIPAddresses ([string]$merged['clientIPAddresses']) `
+            -SubnetMask ([string]$merged['subnetMask']) `
+            -Router ([string]$merged['defaultGatewayAddress']) `
+            -DnsServer ([string]$merged['dnsServerAddress']) `
+            -DomainName $(if ($merged.ContainsKey('domainName')) { [string]$merged['domainName'] } else { 'localdomain' }) `
+            -ServerIdentifier $(if ($merged.ContainsKey('serverIdentifier')) { [string]$merged['serverIdentifier'] } else { $null }) `
+            -NetBIOSNameServer $(if ($merged.ContainsKey('netbiosNameServer')) { [string]$merged['netbiosNameServer'] } else { $null }) `
+            -LeaseTimeSeconds $(if ($merged.ContainsKey('leaseTimeSeconds')) { [int]$merged['leaseTimeSeconds'] } else { 86400 }) `
+            -OfferTimeoutSeconds $(if ($merged.ContainsKey('offerTimeoutSeconds')) { [int]$merged['offerTimeoutSeconds'] } else { 60 }) `
+            -LeaseFile $leaseFile `
+            -StaticLeases $(if ($merged.ContainsKey('staticLeases')) { [string[]]$merged['staticLeases'] } else { @() }) `
+            -ExcludeAddresses $(if ($merged.ContainsKey('excludeAddresses')) { [string[]]$merged['excludeAddresses'] } else { @() }) `
+            -ConflictDetection:$(if ($merged.ContainsKey('conflictDetection')) { [bool]$merged['conflictDetection'] } else { $false }) `
+            -CustomOptions $(if ($merged.ContainsKey('customOptions')) { [string[]]$merged['customOptions'] } else { @() }) `
+            -NextServer $(if ($merged.ContainsKey('nextServer')) { [string]$merged['nextServer'] } else { $null }) `
+            -BootFile $(if ($merged.ContainsKey('bootFile')) { [string]$merged['bootFile'] } else { $null }) `
+            -TftpServerName $(if ($merged.ContainsKey('tftpServerName')) { [string]$merged['tftpServerName'] } else { $null })
+    }
+    return , $scopes
+}
+
+function Select-DhcpScope {
+    <#
+        Pick which scope's Config a received packet belongs to. With a single
+        scope the giaddr is never checked (preserves prior single-scope
+        behavior regardless of relay topology). With multiple scopes, a
+        non-relayed packet (giaddr 0.0.0.0) falls back to the first scope,
+        and a relayed packet is matched by giaddr falling inside a scope's
+        subnet (giaddr & mask == scope network & mask); no match returns $null
+        so the caller can drop the packet instead of guessing.
+    #>
+    [OutputType([psobject])]
+    param(
+        [Parameter(Mandatory)][psobject[]]$Scopes,
+        [Parameter(Mandatory)][psobject]$Request
+    )
+
+    if ($Scopes.Count -le 1) { return $Scopes[0] }
+    if ($Request.RelayIP -eq '0.0.0.0') { return $Scopes[0] }
+
+    $relayValue = ConvertTo-UInt32IP $Request.RelayIP
+    foreach ($scope in $Scopes) {
+        $maskValue = ConvertTo-UInt32IP $scope.SubnetMask
+        if (($relayValue -band $maskValue) -eq ($scope.RangeStart -band $maskValue)) { return $scope }
+    }
+    return $null
+}
+
+# ----------------------------------------------------------------------------
 # DHCP option encoding (pure)
 # ----------------------------------------------------------------------------
 
 function New-DhcpOption {
     <#
         Encode a single DHCP option as bytes: code, length, value...
-        Supported codes: 1/3/6/44/54 (IPv4), 15 (ASCII), 51/58/59 (uint32
-        seconds), 53 (message type, single byte).
+
+        Without -Type, a fixed set of well-known codes is recognized: 1/3/6/28/44/54
+        (IPv4, comma-separated lists allowed), 15/66/67 (ASCII), 51/58/59
+        (uint32 seconds), 53 (message type, single byte). Unknown codes throw.
+
+        With -Type, any code (including unassigned/vendor ones) can be encoded
+        explicitly; this is how -CustomOptions specs are turned into bytes.
     #>
     [OutputType([byte[]])]
     param(
         [Parameter(Mandatory)][int]$Code,
-        [Parameter(Mandatory)]$Value
+        [Parameter(Mandatory)]$Value,
+        [ValidateSet('ip', 'ip-list', 'uint16', 'uint32', 'int32', 'byte', 'string', 'hex', 'domain-list', 'classless-routes')]
+        [string]$Type
     )
 
-    switch ($Code) {
-        { $_ -in 1, 3, 6, 44, 54 } { $data = [byte[]](ConvertTo-IPv4Octets $Value); break }
-        15 { $data = [System.Text.Encoding]::ASCII.GetBytes([string]$Value); break }
-        { $_ -in 51, 58, 59 } {
-            $seconds = [uint32]$Value
-            $data = [byte[]]@(
-                [byte](($seconds -shr 24) -band 0xFF),
-                [byte](($seconds -shr 16) -band 0xFF),
-                [byte](($seconds -shr 8) -band 0xFF),
-                [byte]($seconds -band 0xFF)
-            )
-            break
+    if ($PSBoundParameters.ContainsKey('Type')) {
+        switch ($Type) {
+            'ip' { $data = ConvertTo-IPv4ListBytes $Value; break }
+            'ip-list' { $data = ConvertTo-IPv4ListBytes $Value; break }
+            'uint16' { $data = ConvertTo-UInt16Bytes $Value; break }
+            'uint32' { $data = ConvertTo-UInt32Bytes $Value; break }
+            'int32' { $data = ConvertTo-Int32Bytes $Value; break }
+            'byte' { $data = [byte[]]@([byte]$Value); break }
+            'string' { $data = [System.Text.Encoding]::ASCII.GetBytes([string]$Value); break }
+            'hex' { $data = ConvertFrom-HexString $Value; break }
+            'domain-list' { $data = ConvertTo-DomainListBytes $Value; break }
+            'classless-routes' { $data = ConvertTo-ClasslessRouteBytes $Value; break }
         }
-        53 { $data = [byte[]]@([byte][int]$Value); break }
-        default { throw "Unsupported DHCP option code: $Code" }
+    }
+    else {
+        switch ($Code) {
+            { $_ -in 1, 3, 6, 28, 44, 54 } { $data = ConvertTo-IPv4ListBytes $Value; break }
+            { $_ -in 15, 66, 67 } { $data = [System.Text.Encoding]::ASCII.GetBytes([string]$Value); break }
+            { $_ -in 51, 58, 59 } { $data = ConvertTo-UInt32Bytes $Value; break }
+            53 { $data = [byte[]]@([byte][int]$Value); break }
+            default { throw "Unsupported DHCP option code: $Code (pass -Type to encode an arbitrary option)" }
+        }
     }
 
     if ($data.Length -gt 255) { throw "DHCP option $Code is too long: $($data.Length) bytes." }
@@ -741,6 +1072,14 @@ function New-DhcpReplyPacket {
             $available[44] = $Config.NetBIOSNameServer
             $defaultOrder += 44
         }
+        if ($Config.TftpServerName) {
+            $available[66] = $Config.TftpServerName
+            $defaultOrder += 66
+        }
+        if ($Config.BootFile) {
+            $available[67] = $Config.BootFile
+            $defaultOrder += 67
+        }
 
         $codes = if ($Request.ParameterRequestList) {
             @($Request.ParameterRequestList | Where-Object { $available.ContainsKey($_) } | Select-Object -Unique)
@@ -750,6 +1089,12 @@ function New-DhcpReplyPacket {
         }
         foreach ($code in $codes) {
             $opts.AddRange([byte[]](New-DhcpOption -Code $code -Value $available[$code]))
+        }
+
+        # Operator-configured extra options (-CustomOptions) are always sent,
+        # regardless of the client's parameter request list.
+        foreach ($custom in $Config.CustomOptions) {
+            $opts.AddRange([byte[]](New-DhcpOption -Code $custom.Code -Value $custom.Value -Type $custom.Type))
         }
     }
     $opts.Add([byte]255) # end marker
@@ -791,14 +1136,22 @@ function New-DhcpReplyPacket {
         $yiOctets = ConvertTo-IPv4Octets $yiaddr
         for ($i = 0; $i -lt 4; $i++) { $packet[16 + $i] = [byte]$yiOctets[$i] } # yiaddr
     }
-    # siaddr(20-23) stays zero
+    if ($MessageType -ne 'NAK' -and $Config.NextServer) {
+        $siOctets = ConvertTo-IPv4Octets $Config.NextServer
+        for ($i = 0; $i -lt 4; $i++) { $packet[20 + $i] = [byte]$siOctets[$i] } # siaddr
+    }
 
     $giOctets = ConvertTo-IPv4Octets $Request.RelayIP
     for ($i = 0; $i -lt 4; $i++) { $packet[24 + $i] = [byte]$giOctets[$i] } # giaddr
 
     $macBytes = ConvertFrom-HexString $Request.ClientMac
     [Array]::Copy($macBytes, 0, $packet, 28, 6) # chaddr
-    # sname(44-107), file(108-235) stay zero
+    # sname(44-107) stays zero
+
+    if ($MessageType -ne 'NAK' -and $Config.BootFile) {
+        $fileBytes = [System.Text.Encoding]::ASCII.GetBytes($Config.BootFile)
+        [Array]::Copy($fileBytes, 0, $packet, 108, $fileBytes.Length) # file, null-terminated by the zeroed remainder
+    }
 
     [Array]::Copy($script:MagicCookie, 0, $packet, 236, 4)
 
@@ -1030,6 +1383,100 @@ function Get-DhcpResponseAction {
 }
 
 # ----------------------------------------------------------------------------
+# Operational logging & status
+# ----------------------------------------------------------------------------
+
+function Write-DhcpLog {
+    <#
+        Write one log line to the console (Write-Host for INFO, Write-Warning
+        for WARN/ERROR, matching this server's existing console output) and,
+        when -LogFile is given, append the same line as plain text.
+    #>
+    param(
+        [Parameter(Mandatory)][ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level,
+        [Parameter(Mandatory)][string]$Message,
+        [string]$LogFile
+    )
+
+    if ($Level -eq 'INFO') { Write-Host $Message }
+    else { Write-Warning $Message }
+
+    if ($LogFile) {
+        $line = '{0} [{1}] {2}' -f (Get-Date).ToUniversalTime().ToString('o'), $Level, $Message
+        Add-Content -Path $LogFile -Value $line -Encoding utf8
+    }
+}
+
+function Save-DhcpStatus {
+    <#
+        Write a JSON snapshot of server state for external monitoring: uptime,
+        packet/message-type counters, and a per-scope summary of active
+        leases/offers/declines. Uses the same tmp-file-then-move pattern as
+        Save-DhcpLeases so a crash mid-write cannot truncate the file.
+    #>
+    param(
+        [Parameter(Mandatory)][psobject[]]$Scopes,
+        [Parameter(Mandatory)][psobject]$Stats,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    $doc = [ordered]@{
+        version      = 1
+        startedAtUtc = $Stats.StartedAtUtc.ToString('o')
+        nowUtc       = (Get-Date).ToUniversalTime().ToString('o')
+        stats        = [ordered]@{
+            packetsReceived = $Stats.PacketsReceived
+            discover        = $Stats.Discover
+            request         = $Stats.Request
+            decline         = $Stats.Decline
+            release         = $Stats.Release
+            inform          = $Stats.Inform
+            unknown         = $Stats.Unknown
+            offerSent       = $Stats.OfferSent
+            ackSent         = $Stats.AckSent
+            nakSent         = $Stats.NakSent
+            errors          = $Stats.Errors
+        }
+        scopes       = @(for ($i = 0; $i -lt $Scopes.Count; $i++) {
+                $s = $Scopes[$i]
+                [ordered]@{
+                    index         = $i
+                    range         = '{0} - {1}' -f (ConvertFrom-UInt32IP $s.RangeStart), (ConvertFrom-UInt32IP $s.RangeEnd)
+                    activeLeases  = $s.Leases.Count
+                    activeOffers  = $s.Offers.Count
+                    declinedCount = $s.DeclinedAddresses.Count
+                    staticCount   = $s.StaticLeases.Count
+                }
+            })
+    }
+
+    $tmp = "$Path.tmp"
+    $doc | ConvertTo-Json -Depth 5 | Set-Content -Path $tmp -Encoding utf8
+    Move-Item -Path $tmp -Destination $Path -Force
+}
+
+function New-DhcpServerStats {
+    <# Create the mutable per-run counters object tracked by Start-DhcpServer. #>
+    [OutputType([psobject])]
+    param([datetime]$StartedAtUtc = (Get-Date).ToUniversalTime())
+
+    return [PSCustomObject]@{
+        StartedAtUtc    = $StartedAtUtc
+        PacketsReceived = 0
+        Discover        = 0
+        Request         = 0
+        Decline         = 0
+        Release         = 0
+        Inform          = 0
+        Unknown         = 0
+        OfferSent       = 0
+        AckSent         = 0
+        NakSent         = 0
+        Errors          = 0
+    }
+}
+
+# ----------------------------------------------------------------------------
 # Socket I/O & server loop (thin wrappers around the pure logic above)
 # ----------------------------------------------------------------------------
 
@@ -1069,113 +1516,190 @@ function Send-DhcpReply {
 
 function Start-DhcpServer {
     param(
-        [Parameter(Mandatory)][psobject]$Config,
-        [switch]$NoReply
+        [Parameter(Mandatory)][psobject[]]$Scopes,
+        [switch]$NoReply,
+        [string]$LogFile,
+        [string]$StatusFile
     )
+
+    $script:ShutdownRequested = $false
+    $stats = New-DhcpServerStats
 
     $port = 67
     $udp = [System.Net.Sockets.UdpClient]::new($port)
     $udp.EnableBroadcast = $true
+    $udp.Client.ReceiveTimeout = 500 # lets the loop notice Ctrl+C without blocking forever
 
-    Write-Host "PSNanoDHCPServ listening on UDP/$port"
-    Write-Host ("  Range  : {0} - {1}" -f (ConvertFrom-UInt32IP $Config.RangeStart), (ConvertFrom-UInt32IP $Config.RangeEnd))
-    Write-Host ("  Mask   : {0}" -f $Config.SubnetMask)
-    Write-Host ("  Router : {0}" -f $Config.Router)
-    Write-Host ("  DNS    : {0}" -f $Config.DnsServer)
-    if ($Config.StaticLeases.Count -gt 0) { Write-Host ("  Static : {0} reservation(s)" -f $Config.StaticLeases.Count) }
-    if ($Config.Exclusions.Count -gt 0) { Write-Host ("  Excl.  : {0} exclusion range(s)" -f $Config.Exclusions.Count) }
-    if ($Config.ConflictDetection) { Write-Host "  Probe  : conflict detection enabled" }
-    if ($NoReply) { Write-Host "  Mode   : no-reply (listening only)" }
+    # Ctrl+C is handled cooperatively: the handler only flips a script-scope
+    # flag (accessible from any scriptblock without relying on closures over
+    # locals) and suppresses the default hard-kill; the receive loop below
+    # polls that flag every ReceiveTimeout so cleanup in `finally` always runs.
+    $cancelHandler = [ConsoleCancelEventHandler] {
+        param($sender, $e)
+        $e.Cancel = $true
+        $script:ShutdownRequested = $true
+    }
+    [Console]::add_CancelKeyPress($cancelHandler)
 
-    if ($Config.LeaseFile) {
-        Write-Host ("  Leases : {0}" -f $Config.LeaseFile)
-        try {
-            $restored = Restore-DhcpLeases -Config $Config -Path $Config.LeaseFile
-            if ($restored -gt 0) { Write-Host ("  Restored {0} lease(s)" -f $restored) }
+    Write-DhcpLog -Level INFO -LogFile $LogFile -Message "PSNanoDHCPServ listening on UDP/$port"
+    for ($i = 0; $i -lt $Scopes.Count; $i++) {
+        $config = $Scopes[$i]
+        $indent = '  '
+        if ($Scopes.Count -gt 1) {
+            Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  Scope $($i + 1):"
+            $indent = '    '
         }
-        catch {
-            Write-Warning "Failed to restore leases from $($Config.LeaseFile): $_"
+        Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Range  : {1} - {2}" -f $indent, (ConvertFrom-UInt32IP $config.RangeStart), (ConvertFrom-UInt32IP $config.RangeEnd))
+        Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Mask   : {1}" -f $indent, $config.SubnetMask)
+        Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Router : {1}" -f $indent, $config.Router)
+        Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}DNS    : {1}" -f $indent, $config.DnsServer)
+        if ($config.StaticLeases.Count -gt 0) { Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Static : {1} reservation(s)" -f $indent, $config.StaticLeases.Count) }
+        if ($config.Exclusions.Count -gt 0) { Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Excl.  : {1} exclusion range(s)" -f $indent, $config.Exclusions.Count) }
+        if ($config.ConflictDetection) { Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Probe  : conflict detection enabled" -f $indent) }
+        if ($config.LeaseFile) {
+            Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Leases : {1}" -f $indent, $config.LeaseFile)
+            try {
+                $restored = Restore-DhcpLeases -Config $config -Path $config.LeaseFile
+                if ($restored -gt 0) { Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("{0}Restored {1} lease(s)" -f $indent, $restored) }
+            }
+            catch {
+                Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to restore leases from $($config.LeaseFile): $_"
+            }
         }
     }
+    if ($NoReply) { Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  Mode   : no-reply (listening only)" }
+    if ($StatusFile) { Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  Status : $StatusFile" }
 
     try {
-        while ($true) {
+        while (-not $script:ShutdownRequested) {
             $remote = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
-            $data = $udp.Receive([ref]$remote)
+            try {
+                $data = $udp.Receive([ref]$remote)
+            }
+            catch [System.Net.Sockets.SocketException] {
+                if ($_.Exception.SocketErrorCode -eq [System.Net.Sockets.SocketError]::TimedOut) { continue }
+                throw
+            }
 
+            $stats.PacketsReceived++
             try { $request = Read-DhcpPacket -Bytes $data }
-            catch { Write-Warning "Ignoring packet from $($remote.Address): $_"; continue }
+            catch {
+                $stats.Errors++
+                Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Ignoring packet from $($remote.Address): $_"
+                continue
+            }
+
+            $config = Select-DhcpScope -Scopes $Scopes -Request $request
+            if (-not $config) {
+                Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("Received {0} (xid={1}) from {2} via relay {3}: no matching scope, dropped" -f $request.MessageTypeName, $request.TransactionId, $request.ClientMac, $request.RelayIP)
+                continue
+            }
+
+            switch ($request.MessageType) {
+                1 { $stats.Discover++ }
+                3 { $stats.Request++ }
+                4 { $stats.Decline++ }
+                7 { $stats.Release++ }
+                8 { $stats.Inform++ }
+                default { $stats.Unknown++ }
+            }
 
             $stateNote = ''
-            $action = Get-DhcpResponseAction -Config $Config -Request $request
+            $action = Get-DhcpResponseAction -Config $config -Request $request
             if ($action.State) { $stateNote = " [$($action.State)]" }
-            Write-Host ("Received {0}{1} (xid={2}) from {3}" -f $request.MessageTypeName, $stateNote, $request.TransactionId, $request.ClientMac)
+            Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("Received {0}{1} (xid={2}) from {3}" -f $request.MessageTypeName, $stateNote, $request.TransactionId, $request.ClientMac)
 
             # NB: "continue" inside a switch continues the switch, not the
             # enclosing while loop, so the loop control stays outside of it.
             switch ($action.Action) {
                 'Ignore' {
-                    Write-Host "  -> no reply: $($action.Reason)"
+                    Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  -> no reply: $($action.Reason)"
                 }
                 'Forget' {
-                    Remove-DhcpOffer -Config $Config -ClientKey $request.LeaseKey
-                    Write-Host "  -> no reply: $($action.Reason)"
+                    Remove-DhcpOffer -Config $config -ClientKey $request.LeaseKey
+                    Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  -> no reply: $($action.Reason)"
                 }
                 'Decline' {
-                    Add-DhcpDecline -Config $Config -Request $request
-                    Write-Host "  -> recorded decline"
+                    Add-DhcpDecline -Config $config -Request $request
+                    Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  -> recorded decline"
                 }
                 'Release' {
-                    Remove-DhcpLease -Config $Config -ClientKey $request.LeaseKey
-                    Write-Host "  -> released lease"
+                    Remove-DhcpLease -Config $config -ClientKey $request.LeaseKey
+                    Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  -> released lease"
                 }
             }
-            if ($Config.LeaseFile -and $action.Action -in 'Decline', 'Release') {
-                try { Save-DhcpLeases -Config $Config -Path $Config.LeaseFile }
-                catch { Write-Warning "Failed to save leases: $_" }
+            if ($config.LeaseFile -and $action.Action -in 'Decline', 'Release') {
+                try { Save-DhcpLeases -Config $config -Path $config.LeaseFile }
+                catch { $stats.Errors++; Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to save leases: $_" }
             }
-            if ($action.Action -ne 'Reply') { continue }
 
-            if ($NoReply) { Write-Host "  -> no-reply mode, not sending $($action.ReplyType)"; continue }
-
-            try {
-                $dest = Get-DhcpReplyDestination -Request $request -ReplyType $action.ReplyType
-                $reply = New-DhcpReplyPacket `
-                    -Config $Config `
-                    -Request $request `
-                    -MessageType $action.ReplyType `
-                    -PreferredIP $action.PreferredIP `
-                    -NoAddressLease:$action.NoAddressLease
-                Send-DhcpReply -UdpClient $udp -Bytes $reply -Address $dest.Address -Port $dest.Port
-                if ($action.NoAddressLease -or $action.ReplyType -eq 'NAK') {
-                    Write-Host ("  -> sent {0} to {1}:{2}" -f $action.ReplyType, $dest.Address, $dest.Port)
+            if ($action.Action -eq 'Reply') {
+                if ($NoReply) {
+                    Write-DhcpLog -Level INFO -LogFile $LogFile -Message "  -> no-reply mode, not sending $($action.ReplyType)"
                 }
                 else {
-                    $yiaddr = '{0}.{1}.{2}.{3}' -f $reply[16], $reply[17], $reply[18], $reply[19]
-                    Write-Host ("  -> sent {0} to {1}:{2}, yiaddr={3}" -f $action.ReplyType, $dest.Address, $dest.Port, $yiaddr)
-                }
-                if ($Config.LeaseFile -and $action.ReplyType -eq 'ACK' -and -not $action.NoAddressLease) {
-                    try { Save-DhcpLeases -Config $Config -Path $Config.LeaseFile }
-                    catch { Write-Warning "Failed to save leases: $_" }
-                }
-            }
-            catch {
-                Write-Warning "Failed to send $($action.ReplyType) to $($request.ClientMac): $_"
-                if ($action.ReplyType -eq 'ACK') {
                     try {
-                        $nak = New-DhcpReplyPacket -Config $Config -Request $request -MessageType 'NAK' -NoAddressLease
-                        $nakDest = Get-DhcpReplyDestination -Request $request -ReplyType 'NAK'
-                        Send-DhcpReply -UdpClient $udp -Bytes $nak -Address $nakDest.Address -Port $nakDest.Port
-                        Write-Host ("  -> sent NAK to {0}:{1}" -f $nakDest.Address, $nakDest.Port)
+                        $dest = Get-DhcpReplyDestination -Request $request -ReplyType $action.ReplyType
+                        $reply = New-DhcpReplyPacket `
+                            -Config $config `
+                            -Request $request `
+                            -MessageType $action.ReplyType `
+                            -PreferredIP $action.PreferredIP `
+                            -NoAddressLease:$action.NoAddressLease
+                        Send-DhcpReply -UdpClient $udp -Bytes $reply -Address $dest.Address -Port $dest.Port
+                        switch ($action.ReplyType) { 'OFFER' { $stats.OfferSent++ } 'ACK' { $stats.AckSent++ } 'NAK' { $stats.NakSent++ } }
+                        if ($action.NoAddressLease -or $action.ReplyType -eq 'NAK') {
+                            Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("  -> sent {0} to {1}:{2}" -f $action.ReplyType, $dest.Address, $dest.Port)
+                        }
+                        else {
+                            $yiaddr = '{0}.{1}.{2}.{3}' -f $reply[16], $reply[17], $reply[18], $reply[19]
+                            Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("  -> sent {0} to {1}:{2}, yiaddr={3}" -f $action.ReplyType, $dest.Address, $dest.Port, $yiaddr)
+                        }
+                        if ($config.LeaseFile -and $action.ReplyType -eq 'ACK' -and -not $action.NoAddressLease) {
+                            try { Save-DhcpLeases -Config $config -Path $config.LeaseFile }
+                            catch { $stats.Errors++; Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to save leases: $_" }
+                        }
                     }
                     catch {
-                        Write-Warning "Failed to send NAK to $($request.ClientMac): $_"
+                        $stats.Errors++
+                        Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to send $($action.ReplyType) to $($request.ClientMac): $_"
+                        if ($action.ReplyType -eq 'ACK') {
+                            try {
+                                $nak = New-DhcpReplyPacket -Config $config -Request $request -MessageType 'NAK' -NoAddressLease
+                                $nakDest = Get-DhcpReplyDestination -Request $request -ReplyType 'NAK'
+                                Send-DhcpReply -UdpClient $udp -Bytes $nak -Address $nakDest.Address -Port $nakDest.Port
+                                $stats.NakSent++
+                                Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("  -> sent NAK to {0}:{1}" -f $nakDest.Address, $nakDest.Port)
+                            }
+                            catch {
+                                $stats.Errors++
+                                Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to send NAK to $($request.ClientMac): $_"
+                            }
+                        }
                     }
                 }
+            }
+
+            if ($StatusFile) {
+                try { Save-DhcpStatus -Scopes $Scopes -Stats $stats -Path $StatusFile }
+                catch { Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to save status: $_" }
             }
         }
     }
     finally {
+        [Console]::remove_CancelKeyPress($cancelHandler)
+        foreach ($config in $Scopes) {
+            if ($config.LeaseFile) {
+                try { Save-DhcpLeases -Config $config -Path $config.LeaseFile }
+                catch { Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to save leases on shutdown: $_" }
+            }
+        }
+        if ($StatusFile) {
+            try { Save-DhcpStatus -Scopes $Scopes -Stats $stats -Path $StatusFile }
+            catch { Write-DhcpLog -Level WARN -LogFile $LogFile -Message "Failed to save status on shutdown: $_" }
+        }
+        Write-DhcpLog -Level INFO -LogFile $LogFile -Message ("Stopped. Stats: received={0}, discover={1}, request={2}, offer={3}, ack={4}, nak={5}, decline={6}, release={7}, errors={8}" -f `
+                $stats.PacketsReceived, $stats.Discover, $stats.Request, $stats.OfferSent, $stats.AckSent, $stats.NakSent, $stats.Decline, $stats.Release, $stats.Errors)
         $udp.Close()
     }
 }
@@ -1185,27 +1709,36 @@ function Start-DhcpServer {
 # ----------------------------------------------------------------------------
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $missing = foreach ($name in 'clientIPAddresses', 'subnetMask', 'defaultGatewayAddress', 'dnsServerAddress') {
-        if ([string]::IsNullOrEmpty((Get-Variable -Name $name -ValueOnly))) { "-$name" }
+    if ($configFile) {
+        $scopes = Read-DhcpServerConfigFile -Path $configFile
     }
-    if ($missing) {
-        throw "Missing required parameter(s): $($missing -join ', '). See the usage block at the top of this script."
+    else {
+        $missing = foreach ($name in 'clientIPAddresses', 'subnetMask', 'defaultGatewayAddress', 'dnsServerAddress') {
+            if ([string]::IsNullOrEmpty((Get-Variable -Name $name -ValueOnly))) { "-$name" }
+        }
+        if ($missing) {
+            throw "Missing required parameter(s): $($missing -join ', '). See the usage block at the top of this script."
+        }
+
+        $scopes = @(New-DhcpServerConfig `
+                -ClientIPAddresses $clientIPAddresses `
+                -SubnetMask $subnetMask `
+                -Router $defaultGatewayAddress `
+                -DnsServer $dnsServerAddress `
+                -DomainName $domainName `
+                -ServerIdentifier $serverIdentifier `
+                -NetBIOSNameServer $netbiosNameServer `
+                -LeaseTimeSeconds $leaseTimeSeconds `
+                -OfferTimeoutSeconds $offerTimeoutSeconds `
+                -LeaseFile $leaseFile `
+                -StaticLeases $staticLeases `
+                -ExcludeAddresses $excludeAddresses `
+                -ConflictDetection:$conflictDetection `
+                -CustomOptions $customOptions `
+                -NextServer $nextServer `
+                -BootFile $bootFile `
+                -TftpServerName $tftpServerName)
     }
 
-    $config = New-DhcpServerConfig `
-        -ClientIPAddresses $clientIPAddresses `
-        -SubnetMask $subnetMask `
-        -Router $defaultGatewayAddress `
-        -DnsServer $dnsServerAddress `
-        -DomainName $domainName `
-        -ServerIdentifier $serverIdentifier `
-        -NetBIOSNameServer $netbiosNameServer `
-        -LeaseTimeSeconds $leaseTimeSeconds `
-        -OfferTimeoutSeconds $offerTimeoutSeconds `
-        -LeaseFile $leaseFile `
-        -StaticLeases $staticLeases `
-        -ExcludeAddresses $excludeAddresses `
-        -ConflictDetection:$conflictDetection
-
-    Start-DhcpServer -Config $config -NoReply:$noreplymode
+    Start-DhcpServer -Scopes $scopes -NoReply:$noreplymode -LogFile $logFile -StatusFile $statusFile
 }

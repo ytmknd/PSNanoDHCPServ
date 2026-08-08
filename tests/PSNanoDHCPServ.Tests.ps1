@@ -930,3 +930,276 @@ Describe 'Conflict detection' {
         $cfg.DeclinedAddresses.ContainsKey('10.0.0.53') | Should -BeTrue
     }
 }
+
+Describe 'Generic option encoder' {
+    It 'encodes an ip-list from a comma-separated string' {
+        (New-DhcpOption -Code 6 -Value '8.8.8.8, 1.1.1.1') -join ',' | Should -Be '6,8,8,8,8,8,1,1,1,1'
+    }
+
+    It 'encodes a uint16 with an explicit type' {
+        (New-DhcpOption -Code 57 -Value 1024 -Type 'uint16') -join ',' | Should -Be '57,2,4,0'
+    }
+
+    It 'encodes raw hex with an explicit type' {
+        (New-DhcpOption -Code 43 -Value '010203' -Type 'hex') -join ',' | Should -Be '43,3,1,2,3'
+    }
+
+    It 'encodes a string for an unknown code with an explicit type' {
+        (New-DhcpOption -Code 252 -Value 'ab' -Type 'string') -join ',' | Should -Be '252,2,97,98'
+    }
+
+    It 'throws on an unknown type' {
+        { New-DhcpOption -Code 99 -Value 'x' -Type 'nope' } | Should -Throw
+    }
+}
+
+Describe 'Multiple DNS and router values' {
+    It 'accepts comma-separated lists and emits them all' {
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+            -Router '10.0.0.1,10.0.0.2' -DnsServer '8.8.8.8,1.1.1.1'
+        $cfg.ServerIdentifier | Should -Be '10.0.0.1'   # first router
+
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $offer = Read-DhcpPacket -Bytes (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER')
+        $offer.Options[3].Length | Should -Be 8
+        $offer.Options[6].Length | Should -Be 8
+        ($offer.Options[6][4..7] -join '.') | Should -Be '1.1.1.1'
+    }
+
+    It 'rejects an invalid entry inside a list' {
+        { New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+                -Router '10.0.0.1' -DnsServer '8.8.8.8,nope' } | Should -Throw
+    }
+}
+
+Describe 'Custom options' {
+    It 'parses specs and emits them in replies' {
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+            -Router '10.0.0.1' -DnsServer '8.8.8.8' `
+            -CustomOptions @('42=ip-list:10.0.0.7', '252=string:http://wpad/wpad.dat')
+
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $offer = Read-DhcpPacket -Bytes (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER')
+        ($offer.Options[42] -join '.') | Should -Be '10.0.0.7'
+        [System.Text.Encoding]::ASCII.GetString($offer.Options[252]) | Should -Be 'http://wpad/wpad.dat'
+    }
+
+    It 'rejects malformed specs' {
+        { New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+                -Router '10.0.0.1' -DnsServer '8.8.8.8' -CustomOptions @('nonsense') } | Should -Throw
+        { New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+                -Router '10.0.0.1' -DnsServer '8.8.8.8' -CustomOptions @('42=ip-list:not-an-ip') } | Should -Throw
+    }
+}
+
+Describe 'PXE boot' {
+    BeforeEach {
+        $script:cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+            -Router '10.0.0.1' -DnsServer '8.8.8.8' `
+            -NextServer '10.0.0.2' -BootFile 'pxelinux.0' -TftpServerName 'tftp.lan'
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $script:reply = New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER'
+    }
+
+    It 'sets siaddr to the next server' {
+        ('{0}.{1}.{2}.{3}' -f $reply[20], $reply[21], $reply[22], $reply[23]) | Should -Be '10.0.0.2'
+    }
+
+    It 'writes the boot file into the file field, null-terminated' {
+        [System.Text.Encoding]::ASCII.GetString($reply, 108, 10) | Should -Be 'pxelinux.0'
+        $reply[118] | Should -Be 0
+    }
+
+    It 'emits options 66 and 67' {
+        $parsed = Read-DhcpPacket -Bytes $reply
+        [System.Text.Encoding]::ASCII.GetString($parsed.Options[66]) | Should -Be 'tftp.lan'
+        [System.Text.Encoding]::ASCII.GetString($parsed.Options[67]) | Should -Be 'pxelinux.0'
+    }
+}
+
+Describe 'Config file and scopes' {
+    BeforeEach {
+        $script:path = Join-Path $TestDrive 'config.json'
+        @{
+            leaseFile         = 'leases.json'
+            conflictDetection = $true
+            scopes            = @(
+                @{
+                    clientIPAddresses     = '192.168.1.100-192.168.1.110'
+                    subnetMask            = '255.255.255.0'
+                    defaultGatewayAddress = '192.168.1.1'
+                    dnsServerAddress      = '8.8.8.8'
+                },
+                @{
+                    clientIPAddresses     = '10.0.0.50-10.0.0.60'
+                    subnetMask            = '255.255.255.0'
+                    defaultGatewayAddress = '10.0.0.1'
+                    dnsServerAddress      = '1.1.1.1'
+                    domainName            = 'b.lan'
+                }
+            )
+        } | ConvertTo-Json -Depth 5 | Set-Content -Path $path
+        $script:scopes = Read-DhcpServerConfigFile -Path $path
+    }
+
+    It 'loads every scope with its own settings' {
+        $scopes.Count | Should -Be 2
+        $scopes[0].RangeStart | Should -Be (ConvertTo-UInt32IP '192.168.1.100')
+        $scopes[1].DomainName | Should -Be 'b.lan'
+    }
+
+    It 'applies global settings to every scope' {
+        $scopes[0].ConflictDetection | Should -BeTrue
+        $scopes[1].ConflictDetection | Should -BeTrue
+    }
+
+    It 'derives a distinct lease file per scope' {
+        $scopes[0].LeaseFile | Should -Be 'leases.1.json'
+        $scopes[1].LeaseFile | Should -Be 'leases.2.json'
+    }
+
+    It 'keeps the exact lease file path for a single scope' {
+        Get-ScopeLeaseFilePath -Path 'leases.json' -Index 0 -Count 1 | Should -Be 'leases.json'
+    }
+
+    It 'throws when no scopes are defined' {
+        $bad = Join-Path $TestDrive 'bad.json'
+        '{ "scopes": [] }' | Set-Content -Path $bad
+        { Read-DhcpServerConfigFile -Path $bad } | Should -Throw
+    }
+
+    It 'selects the scope by giaddr and falls back to the first scope' {
+        $local = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        (Select-DhcpScope -Scopes $scopes -Request $local).RangeStart | Should -Be $scopes[0].RangeStart
+
+        $relayed = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -RelayIP '10.0.0.254')
+        (Select-DhcpScope -Scopes $scopes -Request $relayed).RangeStart | Should -Be $scopes[1].RangeStart
+
+        $unknown = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -RelayIP '172.16.0.1')
+        Select-DhcpScope -Scopes $scopes -Request $unknown | Should -BeNullOrEmpty
+    }
+
+    It 'never checks giaddr when only one scope is configured' {
+        $single = @($scopes[0])
+        $unrelated = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1 -RelayIP '172.16.0.1')
+        (Select-DhcpScope -Scopes $single -Request $unrelated).RangeStart | Should -Be $single[0].RangeStart
+    }
+}
+
+Describe 'Get-ScopeLeaseFilePath' {
+    It 'inserts a 1-based scope number before the extension' {
+        Get-ScopeLeaseFilePath -Path 'leases.json' -Index 0 -Count 3 | Should -Be 'leases.1.json'
+        Get-ScopeLeaseFilePath -Path 'leases.json' -Index 2 -Count 3 | Should -Be 'leases.3.json'
+    }
+
+    It 'keeps the directory component' {
+        $path = Join-Path 'var' 'state.json'
+        $expected = Join-Path 'var' 'state.2.json'
+        Get-ScopeLeaseFilePath -Path $path -Index 1 -Count 2 | Should -Be $expected
+    }
+}
+
+Describe 'Signed and additional generic option types' {
+    It 'encodes a negative int32 without overflowing' {
+        (New-DhcpOption -Code 2 -Value -32400 -Type 'int32') -join ',' | Should -Be '2,4,255,255,129,112'
+    }
+
+    It 'encodes the same data payload for a positive int32 and an equal uint32' {
+        $int32Bytes = New-DhcpOption -Code 2 -Value 32400 -Type 'int32'
+        $uint32Bytes = New-DhcpOption -Code 51 -Value 32400
+        ($int32Bytes[2..5] -join ',') | Should -Be ($uint32Bytes[2..5] -join ',')
+    }
+
+    It 'encodes a single-byte value' {
+        (New-DhcpOption -Code 46 -Value 8 -Type 'byte') -join ',' | Should -Be '46,1,8'
+    }
+
+    It 'encodes a domain search list (option 119, RFC 3397, uncompressed)' {
+        $bytes = New-DhcpOption -Code 119 -Value 'corp.example.com,example.com' -Type 'domain-list'
+        # code, length(31), then labels: 4"corp" 7"example" 3"com" 0, 7"example" 3"com" 0
+        ($bytes -join ',') | Should -Be '119,31,4,99,111,114,112,7,101,120,97,109,112,108,101,3,99,111,109,0,7,101,120,97,109,112,108,101,3,99,111,109,0'
+    }
+
+    It 'rejects an empty domain search list' {
+        { New-DhcpOption -Code 119 -Value '' -Type 'domain-list' } | Should -Throw
+    }
+
+    It 'encodes a classless static route (option 121, RFC 3442)' {
+        $bytes = New-DhcpOption -Code 121 -Value '10.0.1.0/24=10.0.0.1' -Type 'classless-routes'
+        # /24 needs 3 significant octets: [prefix][net x3][gateway x4] = 8 bytes
+        ($bytes -join ',') | Should -Be '121,8,24,10,0,1,10,0,0,1'
+    }
+
+    It 'encodes multiple classless routes and honors a /0 default route' {
+        $bytes = New-DhcpOption -Code 121 -Value '0.0.0.0/0=10.0.0.1,10.0.1.0/24=10.0.0.2' -Type 'classless-routes'
+        # /0 needs 0 significant octets: [prefix][gateway x4] = 5 bytes; /24 needs 3: 1+3+4 = 8 bytes
+        ($bytes -join ',') | Should -Be '121,13,0,10,0,0,1,24,10,0,1,10,0,0,2'
+    }
+
+    It 'rejects a malformed classless route' {
+        { New-DhcpOption -Code 121 -Value 'not-a-route' -Type 'classless-routes' } | Should -Throw
+    }
+
+    It 'expresses the legacy static route option (33) via ip-list' {
+        # Legacy option 33 is just alternating destination/gateway IPv4 pairs.
+        (New-DhcpOption -Code 33 -Value '10.0.1.0,10.0.0.1' -Type 'ip-list') -join ',' | Should -Be '33,8,10,0,1,0,10,0,0,1'
+    }
+}
+
+Describe 'Custom option specs with digits in the type name' {
+    It 'parses type names containing digits (regression: [a-z-]+ used to reject these)' {
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50' -SubnetMask '255.255.255.0' `
+            -Router '10.0.0.1' -DnsServer '8.8.8.8' `
+            -CustomOptions @('26=uint16:1500', '2=int32:-32400')
+
+        $r = Read-DhcpPacket -Bytes (New-TestRequestPacket -MessageType 1)
+        $offer = Read-DhcpPacket -Bytes (New-DhcpReplyPacket -Config $cfg -Request $r -MessageType 'OFFER')
+        ($offer.Options[26] -join ',') | Should -Be '5,220'
+        ($offer.Options[2] -join ',') | Should -Be '255,255,129,112'
+    }
+}
+
+Describe 'Write-DhcpLog' {
+    BeforeEach {
+        $script:logPath = Join-Path $TestDrive 'server.log'
+    }
+
+    It 'appends a timestamped, leveled line to the log file' {
+        Write-DhcpLog -Level INFO -Message 'hello' -LogFile $logPath 6>$null
+        Write-DhcpLog -Level WARN -Message 'careful' -LogFile $logPath 3>$null
+
+        $lines = Get-Content -Path $logPath
+        $lines.Count | Should -Be 2
+        $lines[0] | Should -Match '^\S+ \[INFO\] hello$'
+        $lines[1] | Should -Match '^\S+ \[WARN\] careful$'
+    }
+
+    It 'does not write a file when -LogFile is omitted' {
+        $noFile = Join-Path $TestDrive 'unused.log'
+        Write-DhcpLog -Level INFO -Message 'no file' 6>$null
+        Test-Path -Path $noFile | Should -BeFalse
+    }
+}
+
+Describe 'Save-DhcpStatus' {
+    It 'writes a JSON snapshot of stats and per-scope summaries' {
+        $path = Join-Path $TestDrive 'status.json'
+        $cfg = New-DhcpServerConfig -ClientIPAddresses '10.0.0.50-10.0.0.51' `
+            -SubnetMask '255.255.255.0' -Router '10.0.0.1' -DnsServer '1.1.1.1'
+        Get-LeasableIPAddress -Config $cfg -ClientKey 'aaaaaaaaaaaa' | Out-Null
+
+        $stats = New-DhcpServerStats -StartedAtUtc ([datetime]'2026-06-12T00:00:00Z')
+        $stats.PacketsReceived = 5
+        $stats.Discover = 3
+        $stats.AckSent = 1
+
+        Save-DhcpStatus -Scopes @($cfg) -Stats $stats -Path $path
+
+        $doc = Get-Content -Path $path -Raw | ConvertFrom-Json
+        $doc.stats.packetsReceived | Should -Be 5
+        $doc.stats.discover | Should -Be 3
+        $doc.stats.ackSent | Should -Be 1
+        $doc.scopes.Count | Should -Be 1
+        $doc.scopes[0].activeLeases | Should -Be 1
+    }
+}
