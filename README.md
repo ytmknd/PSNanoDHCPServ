@@ -190,6 +190,42 @@ match the CLI parameter names (`clientIPAddresses`, `subnetMask`,
 
 PowerShell 7+ (`pwsh`). Available on macOS, Linux and Windows.
 
+## Building a Windows executable (PS2EXE)
+
+For distributing to a Windows machine as a single `.exe` (no need for the target
+PC to already have `pwsh`, and double-clicking can prompt for the admin
+elevation the server needs), compile the script with
+[PS2EXE](https://github.com/MScholtes/PS2EXE).
+
+> **This step must be run on Windows.** PS2EXE compiles the script with
+> .NET's `CodeDom`/`CSharpCodeProvider`, which throws
+> `PlatformNotSupportedException` ("Operation is not supported on this
+> platform") on macOS and Linux, even under PowerShell 7 — confirmed while
+> writing these instructions. The module installs fine on any OS, but only
+> Windows can actually produce the `.exe`.
+
+```pwsh
+# On Windows, in either Windows PowerShell 5.1 or PowerShell 7:
+Install-Module -Name ps2exe -Scope CurrentUser -Force
+
+Invoke-ps2exe -inputFile .\psnanodhcpserv.ps1 -outputFile .\psnanodhcpserv.exe `
+    -title 'PSNanoDHCPServ' -description 'Single-file DHCP server' `
+    -version '1.0.0.0' -requireAdmin
+```
+
+- `-requireAdmin` embeds a manifest that triggers the UAC elevation prompt when
+  the `.exe` is launched, since binding UDP/67 needs administrator rights (the
+  same requirement as running the `.ps1` with `sudo`/an elevated shell).
+- Omit `-noConsole` — the server logs every DISCOVER/OFFER/REQUEST/ACK to the
+  console (and optionally `-logFile`), so keep the console window PS2EXE
+  creates by default.
+- The parameters documented above (`-clientIPAddresses`, `-customOptions`,
+  `-configFile`, `-logFile`, etc.) all still work; call the `.exe` the same
+  way you'd call the `.ps1`, e.g.
+  `.\psnanodhcpserv.exe -clientIPAddresses 192.168.1.1-192.168.1.5 -subnetMask 255.255.255.0 -defaultGatewayAddress 192.168.1.254 -dnsServerAddress 8.8.8.8`.
+- Re-run `Invoke-ps2exe` after every change to `psnanodhcpserv.ps1` — the
+  `.exe` is a point-in-time compiled snapshot, not kept in sync automatically.
+
 ## Tests
 
 Tests use [Pester](https://pester.dev/) 5.
